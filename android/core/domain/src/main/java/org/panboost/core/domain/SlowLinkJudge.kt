@@ -32,6 +32,33 @@ object SlowLinkJudge {
     /** 绝对下限：任何并发下低于 16KB/s 的单块都值得警惕。 */
     const val FLOOR_BPS = 16L * 1024
 
+    /** 相对判据比例：候选块速 < 其他链近期中位块速的 35% 才判真慢。 */
+    const val RELATIVE_RATIO = 0.35
+
+    /** 相对判据最少样本数：其他链近期完成块不足此数时一律不判（宁可不杀）。 */
+    const val MIN_SAMPLES = 4
+
+    /**
+     * v0.9 相对判据（自校准，替代按静态带宽预算的 isSlow）。
+     *
+     * 真机日志 #47 实锤静态预算误杀：夸克 4 链×128 块并发，实测单块
+     * 29~49KB/s（聚合 25MB/s，超 20MB/s 预算），四条链全被判慢进黑
+     * 名单——带宽摊薄被当成链质量差。相对判据只跟**其他链的近期块速
+     * 中位数**比：大家都 40KB/s → 谁都不杀；候选 7KB/s vs 众数 40KB/s
+     * → 杀。任何并发规模下自动校准，无需网盘经验带宽。
+     *
+     * @param blockBps 候选块实测吞吐（B/s）
+     * @param otherRecentBps 其他链近期完成块吞吐样本（B/s）
+     */
+    fun isSlowRelative(blockBps: Long, otherRecentBps: List<Long>): Boolean {
+        if (blockBps <= 0) return true
+        if (otherRecentBps.size < MIN_SAMPLES) return false
+        val sorted = otherRecentBps.filter { it > 0 }.sorted()
+        if (sorted.isEmpty()) return false
+        val median = sorted[sorted.size / 2]
+        return median > 0 && blockBps < median * RELATIVE_RATIO
+    }
+
     /**
      * 判定一条链是否真慢。
      *

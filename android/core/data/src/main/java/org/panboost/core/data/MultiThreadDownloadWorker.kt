@@ -93,6 +93,10 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
     /** v8.3.0：分片内容自校验——下载时记摘要、装配时比对（反磁盘损坏/块错位）。 */
     private val partDigests = PartDigests()
 
+    // v0.9：慢链相对判据的样本池——近期完成块 (链序号, B/s)，
+    // 按链排除后取中位数作基准（自校准，替代静态带宽预算）
+    private val recentBps = java.util.ArrayDeque<Pair<Int, Long>>()
+
     /**
      * v7.8.0：Range 降级闸门。
      *
@@ -752,25 +756,30 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             } finally {
                 inflight.remove(slot.key)
             }
-            // v8.2.0：慢链判定改为按并发摊薄缩放（SlowLinkJudge）。
-            // 旧逻辑拿「单块吞吐 < 固定 64KB/s」判慢——低并发时代块≈链没错，
-            // 但云析模式固定高并发后，一条链承载上百块，每块摊到 30~50KB/s
-            // 是健康值。真机日志 #35 正是因此把 UC 两条链全拉黑、速度塌掉。
-            // 现在按「该网盘总带宽 / 每链并发块数 × 比例」判，只对真正
-            // 显著低于公平份额的链拉黑；未测网盘带宽为 0 时只留绝对下限。
+            // v0.9：慢链判据改「相对自校准」——真机日志 #47 实锤静态带宽
+            // 预算误杀：夸克 4 链×128 块，单块 29~49KB/s（聚合 25MB/s 超
+            // 预算），四链全进黑名单后速度塌方。现在只跟**其他链近期完成
+            // 块速的中位数**比（<35% 才杀），任何并发规模自动校准。
             val dt = System.currentTimeMillis() - t0
             if (dt > 0 && urls.size > 1) {
                 val bps = (endExclusive - start) * 1000 / dt
-                val bandwidth = SlowLinkJudge.chainBandwidthBps(panKey)
-                val blocksPerChain = maxWorkers / urls.size
-                if (SlowLinkJudge.isSlow(bps, bandwidth, blocksPerChain)) {
+                val others = synchronized(recentBps) {
+                    recentBps.filter { it.first != linkIdx }.map { it.second }
+                }
+                if (SlowLinkJudge.isSlowRelative(bps, others)) {
                     if (linkPool.markSlow(epoch, linkIdx)) {
+                        val medianKb = others.filter { it > 0 }.sorted()
+                            .getOrNull(others.size / 2)?.div(1024) ?: 0
                         appLog.info(
                             "download",
                             "慢链 #$linkIdx 进黑名单（单块 ${bps / 1024}KB/s，" +
-                                "每链 $blocksPerChain 块并发）——后续块跳过",
+                                "其他链中位 ${medianKb}KB/s）——后续块跳过",
                         )
                     }
+                }
+                synchronized(recentBps) {
+                    recentBps.addLast(linkIdx to bps)
+                    while (recentBps.size > 48) recentBps.removeFirst()
                 }
             }
             budget.onSuccess()
