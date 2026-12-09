@@ -51,7 +51,7 @@ class BaiduDriveRepository @Inject constructor(
      * errno=-6。现在两条来源都读，且以用户刚保存的快照为准。
      */
     private fun cookie(): String {
-        val snapshot = accounts.getCookie("baidu").orEmpty()
+        val snapshot = CookieKit.sanitize(accounts.getCookie("baidu"))
         val live = try {
             val cm = android.webkit.CookieManager.getInstance()
             listOf("https://pan.baidu.com", "https://passport.baidu.com", "https://www.baidu.com")
@@ -63,26 +63,37 @@ class BaiduDriveRepository @Inject constructor(
         return CookieKit.mergeCookie(snapshot, live)
     }
 
-    private fun baseHeaders(): Request.Builder = Request.Builder()
+    private fun liveCookie(): String = try {
+        val cm = android.webkit.CookieManager.getInstance()
+        listOf("https://pan.baidu.com", "https://passport.baidu.com", "https://www.baidu.com")
+            .mapNotNull { cm.getCookie(it) }.joinToString("; ")
+    } catch (_: Exception) {
+        ""
+    }
+
+    private fun baseHeaders(cookie: String): Request.Builder = Request.Builder()
         .header("Accept", "application/json, text/plain, */*")
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         .header("User-Agent", UA)
         .header("Origin", BASE)
         .header("Referer", "$BASE/youth/pan/main#/index?category=all")
         .header("X-Requested-With", "XMLHttpRequest")
-        .apply { cookie().takeIf { it.isNotBlank() }?.let { header("Cookie", it) } }
+        .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
 
     private suspend fun get(path: String, query: Map<String, String>): JSONObject =
-        JSONObject(doGet(path, query))
+        get(path, query, cookie())
 
-    private suspend fun doGet(path: String, query: Map<String, String>): String =
+    private suspend fun get(path: String, query: Map<String, String>, ck: String): JSONObject =
+        JSONObject(doGet(path, query, ck))
+
+    private suspend fun doGet(path: String, query: Map<String, String>, ck: String): String =
         withContext(Dispatchers.IO) {
             val url = buildString {
                 append(BASE).append(path)
                 append("?app_id=$APP_ID&clienttype=0&web=1")
                 query.forEach { (k, v) -> append("&$k=").append(android.net.Uri.encode(v)) }
             }
-            client.newCall(baseHeaders().url(url).get().build()).execute().use { resp ->
+            client.newCall(baseHeaders(ck).url(url).get().build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val hint = when (resp.code) {
                         401, 403 -> "登录已过期——请到「账号」页重新登录或粘贴百度 Cookie"
@@ -111,6 +122,7 @@ class BaiduDriveRepository @Inject constructor(
         val body = doGet(
             "/api/gettemplatevariable",
             mapOf("fields" to "[\"bdstoken\",\"uk\",\"sk\"]"),
+            currentCookie,
         )
         val root = JSONObject(body)
         // 双形态：records[0] 或 result
@@ -127,6 +139,15 @@ class BaiduDriveRepository @Inject constructor(
         appLog.info("drive", "[baidu] 会话提取成功 uk=$uk")
     }
 
+    /** -6 专异常（携带 errno/show_msg，降级梯子据此判定）。 */
+    private class BaiduListException(val errno: Int, val showMsg: String) : IllegalStateException(
+        "百度列表失败 errno=$errno（" + when (errno) {
+            -6, 401, 403 -> showMsg.ifBlank { "登录已过期——请到「账号」页重新登录或粘贴 Cookie" }
+            429 -> "请求过于频繁——请稍后再试"
+            else -> showMsg.ifBlank { "详见日志" }
+        } + "）",
+    )
+
     override suspend fun listFiles(pdirFid: String): List<DriveFile> =
         withContext(Dispatchers.IO) {
             if (cookie().isBlank()) {
@@ -135,51 +156,82 @@ class BaiduDriveRepository @Inject constructor(
             // v7.4.1：百度 list 用 dir 路径参数——Home 传 "0" 表根目录，
             // 百度根目录路径是 "/"；子目录 fid 存的是 path（见下）
             val dir = if (pdirFid == "0") "/" else pdirFid
-            val out = ArrayList<DriveFile>()
-            var page = 1
-            while (true) {
-                val root = get(
-                    "/youth/api/list",
-                    mapOf(
-                        "dir" to dir,
-                        "page" to page.toString(),
-                        "num" to "1000",
-                        "order" to "name",
-                        "desc" to "0",
-                    ),
-                )
-                val errno = root.optInt("errno", -1)
-                if (errno != 0) {
-                    val hint = when (errno) {
-                        -6, 401, 403 -> "登录已过期——请到「账号」页重新登录或粘贴 Cookie"
-                        429 -> "请求过于频繁——请稍后再试"
-                        else -> "详见日志"
+
+            // v0.5：-6 自愈梯子——合并值被百度拒绝时，分别用
+            // 「仅快照」「仅 WebView 实时」重试（两源同键值冲突时
+            // 合并值可能恰好废掉有效的一方）；谁活下来就固化谁。
+            val snapshot = CookieKit.sanitize(accounts.getCookie("baidu"))
+            val variants = listOf(
+                "合并" to cookie(),
+                "仅快照" to snapshot,
+                "仅实时" to liveCookie(),
+            )
+            var lastErr: BaiduListException? = null
+            for ((label, ck) in variants) {
+                if (ck.isBlank()) continue
+                try {
+                    val out = listWithCookie(dir, ck)
+                    if (label != "合并") {
+                        accounts.setCookie("baidu", ck)
+                        appLog.info("drive", "[baidu] $label Cookie 实测有效——已固化到账簿")
                     }
-                    appLog.warn("drive", "[baidu] list errno=$errno")
-                    throw IllegalStateException("百度列表失败 errno=$errno（$hint）")
+                    return@withContext out
+                } catch (e: BaiduListException) {
+                    if (e.errno != -6) throw e
+                    lastErr = e
+                    appLog.warn(
+                        "drive",
+                        "[baidu] list errno=-6（$label Cookie：${CookieKit.fingerprint(ck)}）" +
+                                "——show_msg=${e.showMsg}，降级重试",
+                    )
                 }
-                val list = root.optJSONArray("list") ?: break
-                if (list.length() == 0) break
-                for (i in 0 until list.length()) {
-                    list.optJSONObject(i)?.let { o ->
-                        out.add(
-                            DriveFile(
-                                // v7.4.1：fid 存 path（百度 dir 参数用路径，
-                                // 子目录浏览传 path；下载时 filemetas 接受 path）
-                                fid = o.optString("path"),
-                                name = o.optString("server_filename"),
-                                size = o.optLong("size"),
-                                isDir = o.optInt("isdir") == 1,
-                                updatedAt = "",
-                            )
-                        )
-                    }
-                }
-                if (list.length() < 1000) break
-                page++
             }
-            out
+            throw lastErr ?: IllegalStateException("百度列表失败——详见日志")
         }
+
+    private suspend fun listWithCookie(dir: String, ck: String): List<DriveFile> {
+        val out = ArrayList<DriveFile>()
+        var page = 1
+        while (true) {
+            val root = get(
+                "/youth/api/list",
+                mapOf(
+                    "dir" to dir,
+                    "page" to page.toString(),
+                    "num" to "1000",
+                    "order" to "name",
+                    "desc" to "0",
+                ),
+                ck,
+            )
+            val errno = root.optInt("errno", -1)
+            if (errno != 0) {
+                val showMsg = root.optString("show_msg")
+                appLog.warn("drive", "[baidu] list errno=$errno show_msg=$showMsg")
+                throw BaiduListException(errno, showMsg)
+            }
+            val list = root.optJSONArray("list") ?: break
+            if (list.length() == 0) break
+            for (i in 0 until list.length()) {
+                list.optJSONObject(i)?.let { o ->
+                    out.add(
+                        DriveFile(
+                            // v7.4.1：fid 存 path（百度 dir 参数用路径，
+                            // 子目录浏览传 path；下载时 filemetas 接受 path）
+                            fid = o.optString("path"),
+                            name = o.optString("server_filename"),
+                            size = o.optLong("size"),
+                            isDir = o.optInt("isdir") == 1,
+                            updatedAt = "",
+                        )
+                    )
+                }
+            }
+            if (list.length() < 1000) break
+            page++
+        }
+        return out
+    }
 
     override suspend fun getDownloadUrl(fid: String): String =
         withContext(Dispatchers.IO) {
@@ -227,6 +279,34 @@ class BaiduDriveRepository @Inject constructor(
 
     override suspend fun getDownloadUrls(fid: String, count: Int): List<String> =
         listOf(getDownloadUrl(fid))
+
+    /**
+     * v0.5：Cookie 实测验证——账号页保存后即时调一次 youth list
+     * （dir=/ num=1），把「键齐全=已登录」的假象当场戳穿。
+     * 返回 conclusive=false 表示本次无法下结论（如 Cookie 为空）。
+     */
+    suspend fun verifyCookie(cookie: String): CookieVerifyResult {
+        val ck = CookieKit.sanitize(cookie)
+        if (ck.isBlank()) return CookieVerifyResult(false, "没有解析到有效 Cookie 键值", true)
+        return try {
+            val root = get("/youth/api/list", mapOf("dir" to "/", "page" to "1", "num" to "1"), ck)
+            val errno = root.optInt("errno", -1)
+            val showMsg = root.optString("show_msg")
+            if (errno == 0) {
+                CookieVerifyResult(true, "实测有效", true)
+            } else {
+                CookieVerifyResult(
+                    false,
+                    "实测无效：百度提示「${showMsg.ifBlank { "errno=$errno" }}」",
+                    true,
+                )
+            }
+        } catch (e: Exception) {
+            CookieVerifyResult(false, "实测未完成：${e.message?.take(80) ?: "网络异常"}", false)
+        }
+    }
+
+    data class CookieVerifyResult(val ok: Boolean, val detail: String, val conclusive: Boolean)
 
     private fun sha1Hex(s: String): String =
         MessageDigest.getInstance("SHA-1").digest(s.toByteArray())

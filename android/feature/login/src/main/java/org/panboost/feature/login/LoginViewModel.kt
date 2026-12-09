@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.panboost.core.domain.AccountRepository
 import org.panboost.core.domain.PanCatalog
+import org.panboost.core.network.CookieKit
 import javax.inject.Inject
 
 /**
@@ -40,14 +41,14 @@ class LoginViewModel @Inject constructor(
         }
     }
 
-    /** WebView 采集到的 Cookie（特征键已由页面侧校验）。 */
+    /** WebView 采集到的 Cookie（特征键已由页面侧校验；入库前清洗）。 */
     fun onLoginCookie(cookie: String) {
         if (_uiState.value.loggedIn) return
-        accounts.setCookie(panKey, cookie)
+        accounts.setCookie(panKey, CookieKit.sanitize(cookie))
         _uiState.value = LoginUiState(
             loggedIn = true,
             loading = false,
-            verified = accounts.isVerified(panKey, cookie),
+            verified = accounts.isVerified(panKey, accounts.getCookie(panKey)),
         )
     }
 

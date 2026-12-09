@@ -8,3 +8,4 @@ android/gradle/wrapper/gradle-wrapper.jar
 .gradle/
 .idea/
 .vscode/
+android/build-logic/.kotlin/

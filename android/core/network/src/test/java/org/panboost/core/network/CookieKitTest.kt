@@ -65,6 +65,71 @@ class CookieKitTest {
         assertEquals(emptyList<String>(), CookieKit.pairs("   "))
     }
 
+    // ---- sanitize（v0.5：真机 -6 粘贴垃圾清洗） ----
+
+    @Test
+    fun sanitize_stripsCookiePrefix() {
+        // DevTools 整行复制请求头的典型形态
+        assertEquals(
+            "BDUSS=abc; STOKEN=xyz",
+            CookieKit.sanitize("Cookie: BDUSS=abc; STOKEN=xyz"),
+        )
+    }
+
+    @Test
+    fun sanitize_stripsCaseInsensitivePrefixRepeatedly() {
+        assertEquals("a=1", CookieKit.sanitize("COOKIE: cookie: a=1"))
+    }
+
+    @Test
+    fun sanitize_removesNewlinesAndTabs() {
+        assertEquals(
+            "BDUSS=abc; STOKEN=xyz",
+            CookieKit.sanitize("BDUSS=abc;\n STOKEN=xyz\r\n"),
+        )
+    }
+
+    @Test
+    fun sanitize_stripsSurroundingQuotes() {
+        assertEquals("a=1; b=2", CookieKit.sanitize("\"a=1; b=2\""))
+    }
+
+    @Test
+    fun sanitize_dropsSetCookieAttributeFragments() {
+        assertEquals(
+            "BDUSS=abc",
+            CookieKit.sanitize("BDUSS=abc; Path=/; Domain=.baidu.com; HttpOnly; Secure; SameSite=Lax"),
+        )
+    }
+
+    @Test
+    fun sanitize_nullOrBlank_returnsEmpty() {
+        assertEquals("", CookieKit.sanitize(null))
+        assertEquals("", CookieKit.sanitize("   "))
+        assertEquals("", CookieKit.sanitize("Cookie:"))
+    }
+
+    @Test
+    fun sanitize_keepsValueWithEqualsSign() {
+        assertEquals("k=v=w; a=1", CookieKit.sanitize("k=v=w; a=1"))
+    }
+
+    // ---- fingerprint（v0.5：日志键指纹，不落完整值） ----
+
+    @Test
+    fun fingerprint_listsKeysWithLengthAndEdgeChars() {
+        val fp = CookieKit.fingerprint("BDUSS=ABCDEFGHIJKLMNOP; STOKEN=xyz")
+        org.junit.Assert.assertTrue(fp.contains("BDUSS(16c ABC…NOP)"))
+        org.junit.Assert.assertTrue(fp.contains("STOKEN(3c xyz…xyz)"))
+    }
+
+    @Test
+    fun fingerprint_empty_returnsPlaceholder() {
+        assertEquals("（空）", CookieKit.fingerprint(""))
+        assertEquals("（空）", CookieKit.fingerprint(null))
+        assertEquals("（空）", CookieKit.fingerprint("Path=/; HttpOnly"))
+    }
+
     // ---- setKv ----
 
     @Test

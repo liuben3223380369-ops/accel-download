@@ -23,6 +23,45 @@ object CookieKit {
         "path", "domain", "max-age", "expires", "secure", "httponly", "samesite",
     )
 
+    /**
+     * v0.5：粘贴 Cookie 清洗——真机 errno=-6 的第一嫌疑。
+     *
+     * 用户常从 DevTools 复制整行请求头（带 `Cookie:` 前缀）、带
+     * 换行 / 引号 / Set-Cookie 属性。百度收到 `Cookie: Cookie: BDUSS=…`
+     * 一类畸形串即报「未登录或者无效的登录」。入库前统一清洗：
+     * 剥 `Cookie:` 前缀（反复剥）、去换行/制表符、剥首尾引号、
+     * 丢属性片段（Path=/ 等）与空片段。
+     */
+    fun sanitize(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        var s = raw.trim()
+        while (true) {
+            val m = COOKIE_PREFIX_RE.find(s) ?: break
+            s = s.substring(m.range.last + 1).trim()
+        }
+        s = s.trim('"', '\'').replace(Regex("[\\r\\n\\t]+"), " ")
+        return s.split(";")
+            .map { it.trim() }
+            .filter { p ->
+                val k = p.substringBefore("=").trim().lowercase()
+                p.contains("=") && k.isNotEmpty() && k !in COOKIE_ATTRIBUTES
+            }
+            .joinToString("; ")
+    }
+
+    private val COOKIE_PREFIX_RE = Regex("""(?i)^\s*cookie\s*:""")
+
+    /**
+     * v0.5：Cookie 指纹（日志专用，不落完整值）——排查 -6 时
+     * 确认到底带了哪些键、值长什么样（首尾 3 字符 + 长度）。
+     */
+    fun fingerprint(cookie: String?): String =
+        pairs(cookie).joinToString(" ") { p ->
+            val k = p.substringBefore("=").trim()
+            val v = p.substringAfter("=").trim()
+            "$k(${v.length}c ${v.take(3)}…${v.takeLast(3)})"
+        }.ifEmpty { "（空）" }
+
     /** 快照合并（live 优先，快照补缺键）。 */
     fun mergeCookie(live: String, snapshot: String): String {
         if (live.isBlank()) return snapshot.trim()
