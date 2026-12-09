@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import org.panboost.core.domain.AccountRepository
 import org.panboost.core.domain.DriveFile
 import org.panboost.core.domain.DriveRepository
 import java.security.MessageDigest
@@ -27,6 +28,7 @@ import javax.inject.Singleton
  */
 @Singleton
 class BaiduDriveRepository @Inject constructor(
+    private val accounts: AccountRepository,
     private val appLog: org.panboost.core.logging.AppLog,
 ) : DriveRepository {
 
@@ -35,18 +37,30 @@ class BaiduDriveRepository @Inject constructor(
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    // 会话缓存
+    // 会话缓存（Cookie 变化后必须失效，否则粘贴新 Cookie 仍用旧 uk/sk 签名）
     @Volatile private var uk: Long = 0
     @Volatile private var bdstoken: String = ""
     @Volatile private var sk: String = ""
+    @Volatile private var sessionCookie: String = ""
 
-    private fun cookie(): String = try {
-        val cm = android.webkit.CookieManager.getInstance()
-        listOf("https://pan.baidu.com", "https://passport.baidu.com")
-            .mapNotNull { cm.getCookie(it) }
-            .joinToString("; ")
-    } catch (_: Exception) {
-        ""
+    /**
+     * v0.3：账号账簿快照优先，WebView 罐补缺。
+     *
+     * 旧实现只读 WebView CookieManager——用户从「账号」页粘贴
+     * Cookie 后，账簿里已验证，百度仓库却仍读到空串，列表报
+     * errno=-6。现在两条来源都读，且以用户刚保存的快照为准。
+     */
+    private fun cookie(): String {
+        val snapshot = accounts.getCookie("baidu").orEmpty()
+        val live = try {
+            val cm = android.webkit.CookieManager.getInstance()
+            listOf("https://pan.baidu.com", "https://passport.baidu.com", "https://www.baidu.com")
+                .mapNotNull { cm.getCookie(it) }
+                .joinToString("; ")
+        } catch (_: Exception) {
+            ""
+        }
+        return CookieKit.mergeCookie(snapshot, live)
     }
 
     private fun baseHeaders(): Request.Builder = Request.Builder()
@@ -70,7 +84,13 @@ class BaiduDriveRepository @Inject constructor(
             }
             client.newCall(baseHeaders().url(url).get().build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw IllegalStateException("百度 API HTTP ${resp.code}")
+                    val hint = when (resp.code) {
+                        401, 403 -> "登录已过期——请到「账号」页重新登录或粘贴百度 Cookie"
+                        429 -> "请求过于频繁——请稍后再试"
+                        else -> "详见日志"
+                    }
+                    appLog.warn("drive", "[baidu] HTTP ${resp.code} $path")
+                    throw IllegalStateException("百度 API HTTP ${resp.code}（$hint）")
                 }
                 resp.body?.string() ?: ""
             }
@@ -78,7 +98,16 @@ class BaiduDriveRepository @Inject constructor(
 
     /** 会话参数提取（bdstoken/uk/sk——Cookie 有效时返回）。 */
     private suspend fun ensureSession() {
-        if (uk != 0L && sk.isNotEmpty()) return
+        val currentCookie = cookie()
+        if (currentCookie.isBlank()) {
+            throw IllegalStateException("百度网盘未登录——请到「账号」页登录或粘贴 Cookie")
+        }
+        if (uk != 0L && sk.isNotEmpty() && currentCookie == sessionCookie) return
+        // Cookie 已更换（重登/粘贴），旧签名参数一律作废。
+        uk = 0L
+        bdstoken = ""
+        sk = ""
+        sessionCookie = currentCookie
         val body = doGet(
             "/api/gettemplatevariable",
             mapOf("fields" to "[\"bdstoken\",\"uk\",\"sk\"]"),
@@ -121,7 +150,13 @@ class BaiduDriveRepository @Inject constructor(
                 )
                 val errno = root.optInt("errno", -1)
                 if (errno != 0) {
-                    throw IllegalStateException("百度列表失败 errno=$errno——登录可能过期")
+                    val hint = when (errno) {
+                        -6, 401, 403 -> "登录已过期——请到「账号」页重新登录或粘贴 Cookie"
+                        429 -> "请求过于频繁——请稍后再试"
+                        else -> "详见日志"
+                    }
+                    appLog.warn("drive", "[baidu] list errno=$errno")
+                    throw IllegalStateException("百度列表失败 errno=$errno（$hint）")
                 }
                 val list = root.optJSONArray("list") ?: break
                 if (list.length() == 0) break

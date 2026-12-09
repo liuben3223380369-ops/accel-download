@@ -6,17 +6,18 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * 分享链接解析分发器（v5.0.0：v3.2.8 RESOLVERS/RESOLVE_HINTS
- * 原生等价——夸克/123/蓝奏三网盘）。
+ * 分享链接解析分发器（v5.0.0；v0.3 扩容到 8 家）。
  *
- * 按 URL 域名特征路由到对应实现；未识别的链接给出支持清单
- * 提示（v3.2.8 find_resolver 语义）。
+ * 按 URL 域名特征路由到对应实现；v0.3 新增五家**免登录公开分享**
+ * 直链（GDrive/Dropbox/OneDrive/Box/Yandex——PublicShareResolver）。
+ * 未识别的链接给出支持清单 + 点名网盘提示。
  */
 @Singleton
 class CompositeShareRepository @Inject constructor(
     private val quark: QuarkShareRepository,
     private val pan123: Pan123ShareRepository,
     private val lanzou: LanzouShareResolver,
+    private val publicShares: PublicShareResolver,
 ) : ShareRepository {
 
     override suspend fun resolve(shareUrl: String, passcode: String): List<ShareFile> {
@@ -30,10 +31,30 @@ class CompositeShareRepository @Inject constructor(
             Regex("""lanzou[a-z]*\.(?:com|cn)|lanzn\.com""").containsMatchIn(shareUrl) ->
                 lanzou.resolve(shareUrl, passcode)
 
-            else -> throw IllegalArgumentException(
-                "暂不支持该分享链接。当前支持：夸克网盘、123云盘、蓝奏云" +
-                        "（更多网盘按 ROADMAP 逐步接入）"
-            )
+            Regex("""drive\.google\.com/(file/d/|uc\?|open\?)""").containsMatchIn(shareUrl) ->
+                publicShares.resolve(shareUrl, "gdrive")
+
+            Regex("""dropbox\.com/(s/|scl/fi/)""").containsMatchIn(shareUrl) ->
+                publicShares.resolve(shareUrl, "dropbox")
+
+            Regex("""1drv\.ms/|onedrive\.live\.com/""").containsMatchIn(shareUrl) ->
+                publicShares.resolve(shareUrl, "onedrive")
+
+            Regex("""app\.box\.com/s/|box\.com/s/""").containsMatchIn(shareUrl) ->
+                publicShares.resolve(shareUrl, "box")
+
+            Regex("""disk\.yandex\.com/d/|yadi\.sk/d/""").containsMatchIn(shareUrl) ->
+                publicShares.resolve(shareUrl, "yandex")
+
+            else -> {
+                // v0.3：能识别出网盘就点名（如"百度网盘"），避免笼统报错。
+                val pan = org.panboost.core.domain.PanCatalog.byShareUrl(shareUrl)
+                val target = pan?.let { "「${pan.name}」的" } ?: ""
+                throw IllegalArgumentException(
+                    "暂不支持${target}分享链接。当前支持：夸克网盘、123云盘、蓝奏云、" +
+                            "Google Drive、Dropbox、OneDrive、Box、Yandex（公开分享免登录）"
+                )
+            }
         }
     }
 }

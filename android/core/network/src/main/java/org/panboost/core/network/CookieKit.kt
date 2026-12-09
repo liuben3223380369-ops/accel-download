@@ -10,6 +10,19 @@ import org.json.JSONObject
  */
 object CookieKit {
 
+    /** 把完整 Cookie 串拆成 `k=v` 键值对（忽略空片段/Set-Cookie 属性）。 */
+    fun pairs(cookie: String?): List<String> =
+        cookie.orEmpty().split(";")
+            .map { it.trim() }
+            .filter {
+                val k = it.substringBefore("=").trim()
+                k.isNotEmpty() && it.contains("=") && k.lowercase() !in COOKIE_ATTRIBUTES
+            }
+
+    private val COOKIE_ATTRIBUTES = setOf(
+        "path", "domain", "max-age", "expires", "secure", "httponly", "samesite",
+    )
+
     /** 快照合并（live 优先，快照补缺键）。 */
     fun mergeCookie(live: String, snapshot: String): String {
         if (live.isBlank()) return snapshot.trim()

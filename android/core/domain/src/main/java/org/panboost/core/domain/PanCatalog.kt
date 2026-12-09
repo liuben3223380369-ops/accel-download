@@ -7,8 +7,12 @@ package org.panboost.core.domain
  * 全部从这里取数，新增网盘只改本文件。
  *
  * authKeys：登录成功特征 Cookie 键（全部命中才判"已登录"；
- * 空 = 该网盘登录态存 localStorage/token，Cookie 只能保存供
- * 下载尝试，账簿记"未验证"——v3.2.8 同语义）。
+ * 空 = Cookie 无特征键）。
+ *
+ * tokenKeys（v0.4）：登录态存 localStorage 的网盘——WebView 登录
+ * 完成后读取这些键（阿里 = token：JSON 含 refresh_token；123 =
+ * authorToken：JWT）写入账簿，仓库用 Token 调 API。非空即代表
+ * 该网盘走 Token 通道，Cookie 只作辅助。
  */
 data class PanInfo(
     val key: String,
@@ -18,6 +22,7 @@ data class PanInfo(
     val domains: List<String>,
     val authKeys: List<String>,
     val sharePatterns: List<String>,
+    val tokenKeys: List<String> = emptyList(),
 )
 
 object PanCatalog {
@@ -50,6 +55,8 @@ object PanCatalog {
             listOf("alipan.com", "aliyundrive.com"),
             emptyList(),
             listOf("alipan.com/s/", "aliyundrive.com/s/"),
+            // v0.4：Web 端登录态在 localStorage.token（JSON，含 refresh_token）
+            listOf("token"),
         ),
         PanInfo(
             "weiyun", "腾讯微云",
@@ -75,9 +82,12 @@ object PanCatalog {
         PanInfo(
             "xunlei", "迅雷云盘",
             "https://pan.xunlei.com/", "https://pan.xunlei.com/",
-            listOf("xunlei.com"),
+            listOf("xunlei.com", "pan.xunlei.com"),
             emptyList(),
             listOf("pan.xunlei.com/s/"),
+            // v0.4：Web 端登录态在 localStorage credentials_<clientId>
+            //（JSON，含 access_token/refresh_token/captcha/deviceid）
+            listOf("credentials"),
         ),
         PanInfo(
             "pan123", "123云盘",
@@ -85,6 +95,8 @@ object PanCatalog {
             listOf("123pan.com"),
             emptyList(),
             listOf("123pan.com/s/"),
+            // v0.4：Web 端登录态在 localStorage.authorToken（JWT）
+            listOf("authorToken"),
         ),
         PanInfo(
             "lanzou", "蓝奏云",
@@ -118,14 +130,14 @@ object PanCatalog {
             "https://accounts.google.com/", "https://drive.google.com/drive/my-drive",
             listOf("google.com", "googleusercontent.com"),
             listOf("SAPISID"),
-            listOf("drive.google.com/file/d/", "drive.google.com/uc?id="),
+            listOf("drive.google.com/file/d/", "drive.google.com/uc?id=", "drive.google.com/open?id="),
         ),
         PanInfo(
             "dropbox", "Dropbox",
             "https://www.dropbox.com/", "https://www.dropbox.com/home",
             listOf("dropbox.com", "dropboxusercontent.com"),
             listOf("lid"),
-            listOf("dropbox.com/s/"),
+            listOf("dropbox.com/s/", "dropbox.com/scl/fi/"),
         ),
         PanInfo(
             "onedrive", "OneDrive",

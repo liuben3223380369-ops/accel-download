@@ -113,7 +113,7 @@ internal fun ShareScreenContent(
             item {
                 GradientHeroCard(
                     title = "解析分享链接",
-                    subtitle = "夸克 · 123云盘 · 蓝奏云，勾选后一键批量下载",
+                    subtitle = "夸克 · 123云盘 · 蓝奏云 · GDrive · Dropbox · OneDrive · Box · Yandex（公开分享免登录）",
                     icon = Icons.Filled.Link,
                     gradient = BrandGradient.cool,
                 )

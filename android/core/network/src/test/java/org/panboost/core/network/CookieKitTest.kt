@@ -34,6 +34,37 @@ class CookieKitTest {
         assertEquals("a=1; c=3", CookieKit.mergeCookie("c=3", "a=1"))
     }
 
+    @Test
+    fun mergeCookie_snapshotPriorityForPastedCookie() {
+        // v0.3：百度粘贴 Cookie 优先于 WebView 旧值——
+        // 合并时把快照放在 live 位置即可让快照覆盖同键。
+        assertEquals("BDUSS=new; STOKEN=1", CookieKit.mergeCookie("BDUSS=new; STOKEN=1", "BDUSS=old"))
+    }
+
+    // ---- pairs（v0.3：粘贴 Cookie 同步 WebView） ----
+
+    @Test
+    fun pairs_splitsAndTrims() {
+        assertEquals(
+            listOf("BDUSS=abc", "STOKEN=xyz"),
+            CookieKit.pairs(" BDUSS=abc ; STOKEN=xyz ; "),
+        )
+    }
+
+    @Test
+    fun pairs_ignoresBlankAndAttributeOnlySegments() {
+        assertEquals(
+            listOf("a=1"),
+            CookieKit.pairs("a=1;; Path=/; =broken;"),
+        )
+    }
+
+    @Test
+    fun pairs_nullOrBlank_returnsEmpty() {
+        assertEquals(emptyList<String>(), CookieKit.pairs(null))
+        assertEquals(emptyList<String>(), CookieKit.pairs("   "))
+    }
+
     // ---- setKv ----
 
     @Test

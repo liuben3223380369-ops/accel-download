@@ -2,6 +2,7 @@ package org.panboost.feature.home
 
 import org.panboost.core.domain.AccountEntry
 import org.panboost.core.domain.DriveFile
+import org.panboost.core.domain.PanCatalog
 
 /**
  * 首屏 UiState（v5.2.0 网盘选择层）。
@@ -21,8 +22,8 @@ data class HomeUiState(
     val error: String? = null,
     /** 网盘选择层（v5.2.0）：已登录/已存 Cookie 的网盘。 */
     val availablePans: List<AccountEntry> = emptyList(),
-    /** 当前选中网盘 key（默认夸克——唯一已接浏览 API 的网盘）。 */
-    val selectedPan: String = "quark",
+    /** 当前选中网盘 key（空 = 账簿里没有任何已登录网盘）。 */
+    val selectedPan: String = "",
     /** v8.2.0：正在展开的文件夹名（整夹下载递归列目录中）。 */
     val expandingFolder: String? = null,
 ) {
@@ -30,8 +31,9 @@ data class HomeUiState(
     val showEmpty: Boolean get() = !loading && files.isEmpty()
     /** 选中网盘的中文名。 */
     val selectedPanName: String
-        get() = availablePans.firstOrNull { it.pan.key == selectedPan }
-            ?.pan?.name ?: "夸克网盘"
+        get() = PanCatalog.byKey(selectedPan)?.name
+            ?: availablePans.firstOrNull { it.pan.key == selectedPan }?.pan?.name
+            ?: "网盘"
 }
 
 data class Breadcrumb(val fid: String, val name: String)

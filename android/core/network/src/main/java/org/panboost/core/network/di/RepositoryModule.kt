@@ -11,6 +11,8 @@ import org.panboost.core.domain.ShareRepository
 import org.panboost.core.network.DriveRepositoryProviderImpl
 import org.panboost.core.network.MultiPanCookieStore
 import org.panboost.core.network.QuarkDriveRepository
+import org.panboost.core.network.XunleiCaptchaProvider
+import org.panboost.core.network.XunleiCaptchaRefresher
 import org.panboost.core.network.CompositeShareRepository
 import org.panboost.core.network.QuarkShareRepository
 import javax.inject.Singleton
@@ -39,6 +41,13 @@ abstract class RepositoryModule {
     abstract fun bindAccountRepository(
         impl: MultiPanCookieStore,
     ): AccountRepository
+
+    // v0.4：迅雷网页 captcha 离屏续签器
+    @Binds
+    @Singleton
+    abstract fun bindXunleiCaptchaProvider(
+        impl: XunleiCaptchaRefresher,
+    ): XunleiCaptchaProvider
 
     // v7.5.0：panKey → 仓库（下载 Worker 直链过期后回原网盘重解析）
     @Binds

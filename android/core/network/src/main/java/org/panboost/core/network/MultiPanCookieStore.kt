@@ -1,6 +1,9 @@
 package org.panboost.core.network
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -37,6 +40,7 @@ class MultiPanCookieStore @Inject constructor(
                 .putString(cookieKey("quark"), legacy)
                 .remove("quark")
                 .apply()
+            syncWebView("quark", legacy)
         }
     }
 
@@ -48,6 +52,7 @@ class MultiPanCookieStore @Inject constructor(
                     pan = pan,
                     hasCookie = cookie != null,
                     verified = isVerified(pan.key, cookie),
+                    hasToken = getToken(pan.key) != null,
                 )
             }
         }
@@ -57,21 +62,120 @@ class MultiPanCookieStore @Inject constructor(
 
     override fun setCookie(panKey: String, cookie: String) {
         prefs.edit().putString(cookieKey(panKey), cookie).apply()
+        // v0.3：粘贴/登录得到的 Cookie 同步注入 WebView 罐——否则
+        // 百度等直接读 WebView 的仓库会拿到空串（账号页已登录、
+        // 网盘页却 401 的根因）。
+        syncWebView(panKey, cookie)
         _version.value += 1
     }
 
+    override fun getToken(panKey: String): String? =
+        prefs.getString(tokenKey(panKey), null)?.takeIf { it.isNotBlank() }
+            ?: prefs.getString(cookieKey(panKey), null)   // 兼容旧存法
+                ?.takeIf { PanCatalog.byKey(panKey)?.tokenKeys?.isNotEmpty() == true && it.isNotBlank() }
+                ?: extractTokenFromCookie(panKey)
+
+    override fun setToken(panKey: String, token: String) {
+        prefs.edit().putString(tokenKey(panKey), token).apply()
+        _version.value += 1
+    }
+
+    /** 旧存法兼容：Token 型网盘曾把 Token 存进 Cookie 字段。 */
+    private fun extractTokenFromCookie(panKey: String): String? {
+        val keys = PanCatalog.byKey(panKey)?.tokenKeys ?: return null
+        if (keys.isEmpty()) return null
+        val cookie = prefs.getString(cookieKey(panKey), null) ?: return null
+        for (k in keys) {
+            val re = Regex("""(?:^|;\s*)$k=([^;]+)""")
+            val m = re.find(cookie) ?: continue
+            val v = m.groupValues[1].trim()
+            if (v.isNotEmpty()) return v
+        }
+        return null
+    }
+
     override fun remove(panKey: String) {
-        prefs.edit().remove(cookieKey(panKey)).apply()
+        prefs.edit().remove(cookieKey(panKey)).remove(tokenKey(panKey)).apply()
+        clearWebView(panKey)
         _version.value += 1
     }
 
     override fun isVerified(panKey: String, cookie: String?): Boolean {
-        val keys = PanCatalog.byKey(panKey)?.authKeys ?: return false
+        val pan = PanCatalog.byKey(panKey) ?: return false
+        // v0.4：Token 型网盘——有 Token 即视为已登录
+        if (pan.tokenKeys.isNotEmpty() && !getToken(panKey).isNullOrBlank()) return true
+        val keys = pan.authKeys
         if (keys.isEmpty() || cookie.isNullOrEmpty()) return false
         return keys.all { cookie.contains("$it=", ignoreCase = true) }
     }
 
+    /**
+     * 快照 → WebView CookieManager。
+     *
+     * 必须在主线程调用 CookieManager；保存动作可能来自 OkHttp
+     * 后台线程的 Set-Cookie 续期，因此统一 post 到主线程。
+     */
+    private fun syncWebView(panKey: String, cookie: String) {
+        val pan = PanCatalog.byKey(panKey) ?: return
+        val pairs = CookieKit.pairs(cookie)
+        if (pairs.isEmpty()) return
+        mainThread {
+            try {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                for (url in panCookieUrls(pan)) {
+                    for (pair in pairs) {
+                        cm.setCookie(url, "$pair; Path=/")
+                    }
+                }
+                cm.flush()
+            } catch (_: Throwable) {
+                // WebView 未初始化时忽略；网络层仍可用快照直接发请求。
+            }
+        }
+    }
+
+    /** 删除账号时清掉对应域的 WebView Cookie，避免"删了还能用"。 */
+    private fun clearWebView(panKey: String) {
+        val pan = PanCatalog.byKey(panKey) ?: return
+        mainThread {
+            try {
+                val cm = CookieManager.getInstance()
+                for (url in panCookieUrls(pan)) {
+                    cm.getCookie(url).orEmpty().split(";").map { it.trim() }
+                        .filter { it.contains("=") }
+                        .forEach { pair ->
+                            val key = pair.substringBefore("=").trim()
+                            if (key.isNotEmpty()) cm.setCookie(url, "$key=; Max-Age=0; Path=/")
+                        }
+                }
+                cm.flush()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun panCookieUrls(pan: org.panboost.core.domain.PanInfo): List<String> {
+        val loginHost = runCatching {
+            java.net.URI(pan.loginUrl).host.orEmpty()
+        }.getOrDefault("")
+        return (pan.domains + loginHost)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .map { "https://$it" }
+    }
+
+    private fun mainThread(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            Handler(Looper.getMainLooper()).post(block)
+        }
+    }
+
     private fun cookieKey(panKey: String) = "cookies:$panKey"
+
+    private fun tokenKey(panKey: String) = "token:$panKey"
 
     private companion object {
         const val PREFS_NAME = "panboost_cookies"

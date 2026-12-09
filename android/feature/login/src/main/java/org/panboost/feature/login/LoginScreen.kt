@@ -57,8 +57,10 @@ fun LoginScreen(
         loginUrl = viewModel.pan.loginUrl,
         collectDomains = viewModel.pan.domains + loginHost(viewModel.pan.loginUrl),
         authKeys = viewModel.pan.authKeys,
+        tokenPan = viewModel.pan.tokenKeys.isNotEmpty(),
         loading = uiState.loading,
         onCookie = viewModel::onLoginCookie,
+        onToken = viewModel::onLoginToken,
     )
 }
 
@@ -76,8 +78,10 @@ internal fun LoginScreenContent(
     loginUrl: String,
     collectDomains: List<String>,
     authKeys: List<String>,
+    tokenPan: Boolean = false,
     loading: Boolean,
     onCookie: (String) -> Unit,
+    onToken: (String) -> Unit = {},
 ) {
     Scaffold(
         topBar = { AppTopBar(title = "登录 $panName") },
@@ -97,10 +101,10 @@ internal fun LoginScreenContent(
             }
             GradientHeroCard(
                 title = "登录 $panName",
-                subtitle = if (authKeys.isEmpty()) {
-                    "在下方页面登录，保存网页 Cookie 供下载尝试"
-                } else {
-                    "支持验证码 / 短信 / 扫码登录，完成后点下方按钮"
+                subtitle = when {
+                    tokenPan -> "在下方页面登录，登录态（令牌）自动入库，完成后点下方按钮"
+                    authKeys.isEmpty() -> "在下方页面登录，保存网页 Cookie 供下载尝试"
+                    else -> "支持验证码 / 短信 / 扫码登录，完成后点下方按钮"
                 },
                 icon = Icons.Filled.Login,
                 gradient = BrandGradient.primary,
@@ -129,6 +133,12 @@ internal fun LoginScreenContent(
                             webViewClient = object : WebViewClient() {
                                 override fun onPageFinished(view: WebView, url: String?) {
                                     super.onPageFinished(view, url)
+                                    if (tokenPan) {
+                                        captureToken(view) { raw ->
+                                            if (raw.isNotEmpty()) onToken(raw)
+                                        }
+                                        return@onPageFinished
+                                    }
                                     val cookie = collectCookie(collectDomains)
                                     if (authKeys.isNotEmpty() && cookie != null &&
                                         authKeys.all { cookie.contains("$it=", ignoreCase = true) }
@@ -147,6 +157,21 @@ internal fun LoginScreenContent(
             var manualHint by remember { mutableStateOf("") }
             Button(
                 onClick = {
+                    if (tokenPan) {
+                        val view = webView
+                        if (view == null) {
+                            manualHint = "页面尚未就绪——请稍候再点"
+                            return@Button
+                        }
+                        captureToken(view) { raw ->
+                            if (raw.isNotEmpty()) {
+                                onToken(raw)
+                            } else {
+                                manualHint = "未检测到登录令牌——请先在页面完成登录再点此按钮"
+                            }
+                        }
+                        return@Button
+                    }
                     val cookie = collectCookie(collectDomains)
                     val complete = cookie != null && (
                             authKeys.isEmpty() ||
@@ -200,6 +225,50 @@ private fun collectCookie(domains: List<String>): String? {
     return if (merged.isEmpty()) null
         else merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
 }
+
+/**
+ * Token 型网盘采集（v0.4）：扫 localStorage + sessionStorage 全部键值，
+ * 原样 JSON 回传，由 ViewModel/TokenKit 按网盘解析（阿里 token /
+ * 迅雷 credentials_* / 123 authorToken——键名解析参考 GeZi 下载器）。
+ */
+private fun captureToken(view: WebView, onResult: (String) -> Unit) {
+    view.evaluateJavascript(TOKEN_SCAN_JS) { raw ->
+        val payload = raw?.trim()?.trim('"') ?: ""
+        if (payload.isNotEmpty() && payload != "null" && payload.contains("token")) {
+            onResult(payload)
+        } else {
+            onResult("")
+        }
+    }
+}
+
+/** 通用 storage 扫描脚本：返回键值平面对象 JSON。 */
+private const val TOKEN_SCAN_JS = """
+(function(){
+  try{
+    var out={};
+    var stores=['localStorage','sessionStorage'];
+    for(var si=0;si<stores.length;si++){
+      var s=window[stores[si]];
+      if(!s) continue;
+      for(var i=0;i<s.length;i++){
+        var k=s.key(i)||'';
+        var lk=k.toLowerCase();
+        if(lk.indexOf('token')>=0||lk.indexOf('credential')>=0||
+           lk.indexOf('captcha')>=0||k==='deviceid'||k==='current_sub'){
+          try{out[k]=s.getItem(k);}catch(e){}
+        }
+      }
+    }
+    try{
+      var c=document.cookie||'';
+      var m=c.match(/deviceid=[^;]+/);
+      if(m) out.cookie_deviceid=m[0].split('=')[1];
+    }catch(e){}
+    return JSON.stringify(out);
+  }catch(e){ return '{}'; }
+})()
+"""
 
 private val DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +

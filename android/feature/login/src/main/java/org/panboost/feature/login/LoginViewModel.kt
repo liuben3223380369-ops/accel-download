@@ -50,6 +50,37 @@ class LoginViewModel @Inject constructor(
             verified = accounts.isVerified(panKey, cookie),
         )
     }
+
+    /**
+     * Token 型网盘采集（v0.4）：登录页扫回的 storage JSON 布局，
+     * 按网盘解析出有效令牌才入库（阿里=refresh_token / 迅雷=凭证 JSON /
+     * 123=authorToken JWT）。
+     */
+    fun onLoginToken(storageJson: String) {
+        if (_uiState.value.loggedIn) return
+        val token = extractToken(storageJson) ?: return
+        accounts.setToken(panKey, token)
+        _uiState.value = LoginUiState(
+            loggedIn = true,
+            loading = false,
+            verified = true,
+        )
+    }
+
+    private fun extractToken(storageJson: String): String? = when (panKey) {
+        "alipan" -> org.panboost.core.network.TokenKit.alipanRefreshToken(
+            runCatching {
+                org.json.JSONObject(storageJson).optString("token")
+            }.getOrDefault(""),
+        )
+        "xunlei" -> org.panboost.core.network.TokenKit.xunleiCredentials(storageJson)?.toString()
+        "pan123" -> org.panboost.core.network.TokenKit.pan123Token(
+            runCatching {
+                org.json.JSONObject(storageJson).optString("authorToken")
+            }.getOrDefault(""),
+        )
+        else -> null
+    }
 }
 
 data class LoginUiState(

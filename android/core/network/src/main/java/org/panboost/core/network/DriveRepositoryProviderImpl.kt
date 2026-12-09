@@ -8,9 +8,11 @@ import javax.inject.Singleton
 /**
  * 网盘仓库工厂实现（v7.5.0）。
  *
- * 与 HomeViewModel 的 when 选择保持同一张映射表（quark/uc/tianyi/
- * lanzou/baidu——Cookie 直连五家）；新增网盘时两处同步即可。
- * 未接入的网盘返回 null，调用方（直链刷新）按"不可刷新"降级处理。
+ * 与 HomeViewModel 的 when 选择保持同一张映射表；新增网盘时两处
+ * 同步即可。未接入的网盘返回 null，调用方（直链刷新）按"不可刷新"
+ * 降级处理。
+ *
+ * v0.4：新增 alipan/xunlei/pan123 三家 Token 会话仓库。
  */
 @Singleton
 class DriveRepositoryProviderImpl @Inject constructor(
@@ -19,6 +21,9 @@ class DriveRepositoryProviderImpl @Inject constructor(
     private val tianyi: TianyiDriveRepository,
     private val lanzou: LanzouDriveRepository,
     private val baidu: BaiduDriveRepository,
+    private val alipan: AliDriveRepository,
+    private val xunlei: XunleiDriveRepository,
+    private val pan123: Pan123DriveRepository,
 ) : DriveRepositoryProvider {
 
     override fun forPan(panKey: String): DriveRepository? =
@@ -28,6 +33,9 @@ class DriveRepositoryProviderImpl @Inject constructor(
             "tianyi" -> tianyi
             "lanzou" -> lanzou
             "baidu" -> baidu
+            "alipan" -> alipan
+            "xunlei" -> xunlei
+            "pan123" -> pan123
             else -> null
         }
 }

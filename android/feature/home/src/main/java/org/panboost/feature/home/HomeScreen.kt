@@ -52,6 +52,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.panboost.core.domain.DriveFile
+import org.panboost.core.domain.PanCapabilities
 import org.panboost.core.ui.design.AppTheme
 import org.panboost.core.ui.design.AppTopBar
 import org.panboost.core.ui.design.BadgeTone
@@ -188,7 +189,7 @@ internal fun HomeScreenContent(
                 }
 
                 // 未接浏览 API 的网盘占位
-                if (uiState.selectedPan !in setOf("quark", "uc", "tianyi", "lanzou", "baidu")) {
+                if (!PanCapabilities.isBrowsable(uiState.selectedPan)) {
                     item {
                         SoftCard {
                             Column(
@@ -212,7 +213,7 @@ internal fun HomeScreenContent(
                 }
 
                 // 空 / 错误态
-                if (uiState.showEmpty && uiState.selectedPan in setOf("quark", "uc", "tianyi", "lanzou", "baidu")) {
+                if (uiState.showEmpty && PanCapabilities.isBrowsable(uiState.selectedPan)) {
                     item {
                         SoftCard {
                             Column(
@@ -268,7 +269,7 @@ internal fun HomeScreenContent(
                 }
 
                 // 文件列表
-                if (uiState.selectedPan in setOf("quark", "uc", "tianyi", "lanzou", "baidu")) {
+                if (PanCapabilities.isBrowsable(uiState.selectedPan)) {
                     items(uiState.files, key = { it.fid }) { file ->
                         FileRow(
                             file = file,
@@ -345,6 +346,7 @@ private fun HomeScreenPreview() {
     AppTheme {
         HomeScreenContent(
             uiState = HomeUiState(
+                selectedPan = "quark",
                 files = listOf(
                     DriveFile("1", "电影", 0, true, ""),
                     DriveFile("2", "资料.bin", 5L * 1024 * 1024, false, ""),

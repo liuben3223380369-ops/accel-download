@@ -17,50 +17,61 @@ import org.panboost.core.domain.DriveRepository
 import org.panboost.core.domain.DownloadRepository
 import org.panboost.core.domain.DownloadTask
 import org.panboost.core.domain.FolderCrawler
+import org.panboost.core.domain.PanCapabilities
+import org.panboost.core.domain.PanCatalog
+import org.panboost.core.domain.PanSelection
 import java.util.UUID
 import javax.inject.Inject
 
 /**
- * 首屏 ViewModel（v5.2.0 网盘选择层）。
+ * 首屏 ViewModel（v5.2.0 网盘选择层；v0.3 修复默认请求串盘）。
  *
- * 账户流（已登录/已存 Cookie 网盘）与文件状态合并——网盘 Tab
- * 顶部显示网盘选择条（v3.2.8 首页宫格语义）；切换网盘重置路径
- * 并加载；非夸克网盘不拉 API（UI 显示接入预告，Cookie 已存好）。
+ * 账号账簿是网盘选择的唯一事实来源：进入页面时等第一帧账号流，
+ * 自动落到第一个已登录网盘；一个都没有就不打任何网盘 API，
+ * 只显示"请先登录"。用户在「账号」页新登录/删除 Cookie 后，
+ * 本页回到前台也会经提示符流自动纠正当前网盘。
  */
 @HiltViewModel
 class HomeViewModel @Inject constructor(
-    // v6.6.0：双仓库（夸克 + UC——OpenList quark_uc 同源实证）；
-    // 其余网盘逐家接入（ROADMAP P0#5）
     private val quarkDrive: org.panboost.core.network.QuarkDriveRepository,
     private val ucDrive: org.panboost.core.network.UcDriveRepository,
     private val tianyiDrive: org.panboost.core.network.TianyiDriveRepository,
     private val lanzouDrive: org.panboost.core.network.LanzouDriveRepository,
     private val baiduDrive: org.panboost.core.network.BaiduDriveRepository,
+    private val alipanDrive: org.panboost.core.network.AliDriveRepository,
+    private val xunleiDrive: org.panboost.core.network.XunleiDriveRepository,
+    private val pan123Drive: org.panboost.core.network.Pan123DriveRepository,
     private val downloadRepository: DownloadRepository,
-    accountRepository: AccountRepository,
+    private val accountRepository: AccountRepository,
 ) : ViewModel() {
 
-    /** 当前选中网盘的仓库（v6.6.0：quark/uc 均可浏览下载）。 */
-    private val driveRepository: DriveRepository
-        get() = when (selectedPan.value) {
-            "uc" -> ucDrive
-            "tianyi" -> tianyiDrive
-            "lanzou" -> lanzouDrive
-            "baidu" -> baiduDrive
-            else -> quarkDrive
-        }
+    /** 当前选中网盘的仓库；未接入浏览的网盘返回 null（UI 已守卫）。 */
+    private fun driveRepository(panKey: String): DriveRepository? = when (panKey) {
+        "quark" -> quarkDrive
+        "uc" -> ucDrive
+        "tianyi" -> tianyiDrive
+        "lanzou" -> lanzouDrive
+        "baidu" -> baiduDrive
+        "alipan" -> alipanDrive
+        "xunlei" -> xunleiDrive
+        "pan123" -> pan123Drive
+        else -> null
+    }
 
-    private val selectedPan = MutableStateFlow("quark")
+    private val accounts = MutableStateFlow<List<AccountEntry>>(emptyList())
+    private val selectedPan = MutableStateFlow("")
     private val panel = MutableStateFlow(HomeUiState())
+    private var initialLoadDone = false
 
     val uiState: StateFlow<HomeUiState> = combine(
         panel,
-        accountRepository.observeAll(),
+        accounts,
         selectedPan,
-    ) { p, accounts, sel ->
+    ) { p, entries, sel ->
+        val available = entries.filter { it.hasCookie || it.hasToken }
         p.copy(
-            availablePans = accounts.filter { it.hasCookie },
-            selectedPan = sel,
+            availablePans = available,
+            selectedPan = PanSelection.resolve(sel, available.map { it.pan.key }),
         )
     }.stateIn(
         scope = viewModelScope,
@@ -69,7 +80,28 @@ class HomeViewModel @Inject constructor(
     )
 
     init {
-        load(panel.value.currentFid)
+        viewModelScope.launch {
+            accountRepository.observeAll().collect { entries ->
+                accounts.value = entries
+                val available = entries.filter { it.hasCookie || it.hasToken }.map { it.pan.key }
+                val resolved = PanSelection.resolve(selectedPan.value, available)
+                if (resolved != selectedPan.value) {
+                    selectedPan.value = resolved
+                    panel.update {
+                        it.copy(
+                            path = listOf(Breadcrumb("0", "我的网盘")),
+                            files = emptyList(),
+                            error = null,
+                        )
+                    }
+                    initialLoadDone = false
+                }
+                if (!initialLoadDone) {
+                    initialLoadDone = true
+                    load(panel.value.currentFid)
+                }
+            }
+        }
     }
 
     fun onIntent(intent: HomeIntent) {
@@ -86,7 +118,14 @@ class HomeViewModel @Inject constructor(
 
     private fun selectPan(panKey: String) {
         if (panKey == selectedPan.value) return
+        if (accounts.value.none { it.pan.key == panKey && (it.hasCookie || it.hasToken) }) {
+            panel.update {
+                it.copy(error = "「${PanCatalog.byKey(panKey)?.name ?: panKey}」未登录——请到「账号」页登录或粘贴 Cookie")
+            }
+            return
+        }
         selectedPan.value = panKey
+        initialLoadDone = true
         panel.update {
             it.copy(
                 path = listOf(Breadcrumb("0", "我的网盘")),
@@ -99,12 +138,41 @@ class HomeViewModel @Inject constructor(
 
     private fun load(fid: String) {
         if (panel.value.loading) return  // 防抖
-        // v6.6.0：夸克 + UC 已接浏览 API（其余网盘 UI 占位，Cookie 已存）
-        if (selectedPan.value !in SUPPORTED_BROWSE) return
+        val panKey = selectedPan.value
+        if (panKey.isBlank()) {
+            panel.update {
+                it.copy(
+                    loading = false,
+                    files = emptyList(),
+                    error = "还没有登录任何网盘——请到「账号」页登录或粘贴 Cookie",
+                )
+            }
+            return
+        }
+        if (accounts.value.none { it.pan.key == panKey && (it.hasCookie || it.hasToken) }) {
+            panel.update {
+                it.copy(
+                    loading = false,
+                    files = emptyList(),
+                    error = "「${PanCatalog.byKey(panKey)?.name ?: panKey}」未登录——请到「账号」页登录或粘贴 Cookie",
+                )
+            }
+            return
+        }
+        // 未接浏览 API 的网盘（Cookie 已存）：UI 显示占位，不发请求。
+        if (!PanCapabilities.isBrowsable(panKey) || driveRepository(panKey) == null) {
+            panel.update { it.copy(loading = false, files = emptyList(), error = null) }
+            return
+        }
         panel.update { it.copy(loading = true, error = null) }
+        val repo = driveRepository(panKey)
+        if (repo == null) {
+            panel.update { it.copy(loading = false, files = emptyList(), error = null) }
+            return
+        }
         viewModelScope.launch {
             try {
-                val files = driveRepository.listFiles(fid)
+                val files = repo.listFiles(fid)
                 panel.update { it.copy(loading = false, files = files) }
             } catch (e: Exception) {
                 panel.update {
@@ -135,11 +203,17 @@ class HomeViewModel @Inject constructor(
     private fun downloadFile(file: DriveFile) {
         val state = panel.value
         if (state.downloading != null) return
+        val repo = driveRepository(selectedPan.value)
+        if (repo == null) {
+            panel.update {
+                it.copy(snackbar = "「${PanCatalog.byKey(selectedPan.value)?.name ?: selectedPan.value}」的浏览下载尚未接入")
+            }
+            return
+        }
         panel.update { it.copy(downloading = file) }
         viewModelScope.launch {
             try {
-                // v6.3.0：多直链解析（4 条 CDN 节点轮换——总吞吐×N）
-                val urls = driveRepository.getDownloadUrls(file.fid, 4)
+                val urls = repo.getDownloadUrls(file.fid, 4)
                 if (urls.isEmpty()) {
                     throw IllegalStateException("直链解析失败（空响应）")
                 }
@@ -151,10 +225,7 @@ class HomeViewModel @Inject constructor(
                         fileName = file.name,
                         mimeType = guessMime(file.name),
                         totalBytes = file.size,
-                        // v6.6.0：动态传当前网盘（Worker 泛化上下文）
                         panKey = selectedPan.value,
-                        // v7.5.0：fid 贯通到 Worker——直链过期后可回
-                        // 原网盘重解析，从断点继续
                         fid = file.fid,
                     )
                 )
@@ -178,16 +249,19 @@ class HomeViewModel @Inject constructor(
     /**
      * v8.2.0：整夹下载——递归展开文件夹，逐文件取直链并入队，
      * 每个任务携带相对路径，落盘时重建原目录结构。
-     *
-     * 遍历器只依赖 DriveRepository.listFiles，夸克/UC/天翼/蓝奏/百度
-     * 五家都实现了该能力，因此**不挑网盘**。
      */
     private fun downloadFolder(dir: DriveFile) {
         if (panel.value.expandingFolder != null) return
+        val repo = driveRepository(selectedPan.value)
+        if (repo == null) {
+            panel.update {
+                it.copy(snackbar = "「${PanCatalog.byKey(selectedPan.value)?.name ?: selectedPan.value}」的浏览下载尚未接入")
+            }
+            return
+        }
         panel.update { it.copy(expandingFolder = dir.name) }
         viewModelScope.launch {
             try {
-                val repo = driveRepository
                 val crawled = FolderCrawler.crawl(dir.fid) {
                     repo.listFiles(it)
                 }
@@ -223,7 +297,6 @@ class HomeViewModel @Inject constructor(
                                 totalBytes = file.size,
                                 panKey = selectedPan.value,
                                 fid = file.fid,
-                                // v8.2.0：相对路径（含子目录）→ Worker 重建目录结构
                                 relativePath = discovered.relativePath,
                             )
                         )
@@ -266,7 +339,6 @@ class HomeViewModel @Inject constructor(
     }
 
     private companion object {
-        /** v7.2.0：Cookie 直连五家全通（+百度 youth API）。 */
-        val SUPPORTED_BROWSE = setOf("quark", "uc", "tianyi", "lanzou", "baidu")
+        /** 能力唯一来源在 PanCapabilities（domain 层），此处不再重复维护。 */
     }
 }

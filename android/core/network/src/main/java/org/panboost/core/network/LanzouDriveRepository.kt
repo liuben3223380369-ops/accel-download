@@ -7,6 +7,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import org.panboost.core.domain.AccountRepository
 import org.panboost.core.domain.DriveFile
 import org.panboost.core.domain.DriveRepository
 import java.util.concurrent.TimeUnit
@@ -30,6 +31,7 @@ import javax.inject.Singleton
  */
 @Singleton
 class LanzouDriveRepository @Inject constructor(
+    private val accounts: AccountRepository,
     private val appLog: org.panboost.core.logging.AppLog,
 ) : DriveRepository {
 
@@ -39,34 +41,56 @@ class LanzouDriveRepository @Inject constructor(
         .followRedirects(true)
         .build()
 
-    /** 会话缓存（uid/vei——Cookie 有效期内复用）。 */
+    /** 会话缓存（uid/vei——Cookie 有效期内复用；Cookie 更换后作废）。 */
     @Volatile
     private var cachedUid: String? = null
 
     @Volatile
     private var cachedVei: String? = null
 
-    private fun cookie(): String = try {
-        val cm = android.webkit.CookieManager.getInstance()
-        listOf("https://pc.woozooo.com", "https://www.lanzou.com", "https://pan.lanzoui.com")
-            .mapNotNull { cm.getCookie(it) }
-            .joinToString("; ")
-    } catch (_: Exception) {
-        ""
+    @Volatile
+    private var sessionCookie: String = ""
+
+    /**
+     * v0.3：账号账簿快照优先，WebView 罐补缺。
+     *
+     * 旧实现只读 WebView CookieManager——「账号」页粘贴的 Cookie
+     * 在账簿里已保存，蓝奏仓库却读不到，与百度同款盲区。
+     */
+    private fun cookie(): String {
+        val snapshot = accounts.getCookie("lanzou").orEmpty()
+        val live = try {
+            val cm = android.webkit.CookieManager.getInstance()
+            listOf(
+                "https://pc.woozooo.com",
+                "https://www.lanzou.com",
+                "https://pan.lanzoui.com",
+                "https://lanzn.com",
+            ).mapNotNull { cm.getCookie(it) }.joinToString("; ")
+        } catch (_: Exception) {
+            ""
+        }
+        return CookieKit.mergeCookie(snapshot, live)
     }
 
     private suspend fun session(): Pair<String, String> =
         withContext(Dispatchers.IO) {
-            cachedUid?.let { u -> cachedVei?.let { v -> return@withContext u to v } }
-            val c = cookie()
-            if (c.isBlank()) {
-                throw IllegalStateException("蓝奏云未登录——请到「账号」页登录蓝奏云")
+            val currentCookie = cookie()
+            if (currentCookie.isBlank()) {
+                throw IllegalStateException("蓝奏云未登录——请到「账号」页登录或粘贴 Cookie")
             }
+            // Cookie 更换（重登/粘贴）后旧 uid/vei 作废。
+            if (cachedUid != null && cachedVei != null && currentCookie == sessionCookie) {
+                return@withContext cachedUid!! to cachedVei!!
+            }
+            cachedUid = null
+            cachedVei = null
+            sessionCookie = currentCookie
             val page = client.newCall(
                 Request.Builder()
                     .url("https://pc.woozooo.com/mydisk.php?item=files&action=index")
                     .header("User-Agent", UA)
-                    .header("Cookie", c)
+                    .header("Cookie", currentCookie)
                     .build()
             ).execute().use { resp ->
                 if (!resp.isSuccessful) {
