@@ -8,12 +8,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Login
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -21,20 +23,24 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.panboost.core.ui.design.AppTheme
+import org.panboost.core.ui.design.AppTopBar
+import org.panboost.core.ui.design.BrandGradient
+import org.panboost.core.ui.design.GradientHeroCard
+import org.panboost.core.ui.design.Metrics
+import org.panboost.core.ui.design.SoftCard
 
 /**
- * 通用网盘登录屏（v5.1.1 采集域修正）。
+ * 通用网盘登录屏 —— 卡片式重构。
  *
- * v5.1.0 及之前的 bug：Cookie 采集域用 PanCatalog domains.first()
- * （夸克 = quark.cn），而 __puus/__pus 实际种在登录页 host
- * （pan.quark.cn）——采到的 Cookie 不全，带去 API 即 401/空列表。
- * v5.1.1：多域合并采集（登录页 host 优先 + PanCatalog 全部域），
- * 同键以更精确域（后采集）覆盖。
+ * 多域合并采集 Cookie（登录页 host 优先 + PanCatalog 全域），
+ * 同键以更精确域覆盖。保留全部采集逻辑，仅精致化 UI。
  */
 @Composable
 fun LoginScreen(
@@ -63,7 +69,6 @@ private fun loginHost(loginUrl: String): String = try {
     ""
 }
 
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun LoginScreenContent(
@@ -74,64 +79,78 @@ internal fun LoginScreenContent(
     loading: Boolean,
     onCookie: (String) -> Unit,
 ) {
-    Scaffold(topBar = { TopAppBar(title = { Text("登录$panName") }) }) { padding ->
+    Scaffold(
+        topBar = { AppTopBar(title = "登录 $panName") },
+        containerColor = MaterialTheme.colorScheme.background,
+    ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text(
-                text = if (authKeys.isEmpty()) {
-                    "在下方页面登录（该网盘登录态不存 Cookie，保存网页 Cookie 供下载尝试）"
+            if (loading) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(Metrics.pill)),
+                )
+            }
+            GradientHeroCard(
+                title = "登录 $panName",
+                subtitle = if (authKeys.isEmpty()) {
+                    "在下方页面登录，保存网页 Cookie 供下载尝试"
                 } else {
-                    "在下方页面登录账号（支持验证码/短信/扫码）"
+                    "支持验证码 / 短信 / 扫码登录，完成后点下方按钮"
                 },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                icon = Icons.Filled.Login,
+                gradient = BrandGradient.primary,
+                modifier = Modifier.padding(horizontal = Metrics.screenPad, vertical = Metrics.gapSmall),
             )
             var webView by remember { mutableStateOf<WebView?>(null) }
-            AndroidView(
-                factory = { context ->
-                    WebView(context).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.userAgentString = DESKTOP_UA
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        CookieManager.getInstance().setAcceptCookie(true)
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(view: WebView, url: String?) {
-                                super.onPageFinished(view, url)
-                                val cookie = collectCookie(collectDomains)
-                                if (authKeys.isNotEmpty() && cookie != null &&
-                                    authKeys.all {
-                                        cookie.contains("$it=", ignoreCase = true)
+            androidx.compose.material3.Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = Metrics.screenPad, vertical = Metrics.gapSmall)
+                    .clip(RoundedCornerShape(Metrics.card)),
+                shape = RoundedCornerShape(Metrics.card),
+                color = MaterialTheme.colorScheme.surface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                AndroidView(
+                    factory = { context ->
+                        WebView(context).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.userAgentString = DESKTOP_UA
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    val cookie = collectCookie(collectDomains)
+                                    if (authKeys.isNotEmpty() && cookie != null &&
+                                        authKeys.all { cookie.contains("$it=", ignoreCase = true) }
+                                    ) {
+                                        onCookie(cookie)
                                     }
-                                ) {
-                                    onCookie(cookie)
                                 }
                             }
+                            webView = this
+                            loadUrl(loginUrl)
                         }
-                        webView = this
-                        loadUrl(loginUrl)
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
             var manualHint by remember { mutableStateOf("") }
             Button(
                 onClick = {
                     val cookie = collectCookie(collectDomains)
-                    // v5.2.1：手动保存严格校验特征键（此前"Cookie 非空"
-                    // 即存——无关跟踪 Cookie 也算，存下的快照请求必失败，
-                    // 真机"登录 3 秒即失效"根因之一）
                     val complete = cookie != null && (
                             authKeys.isEmpty() ||
-                                    authKeys.all {
-                                        cookie!!.contains("$it=", ignoreCase = true)
-                                    }
+                                    authKeys.all { cookie!!.contains("$it=", ignoreCase = true) }
                             )
                     if (complete) {
                         onCookie(cookie!!)
@@ -139,9 +158,10 @@ internal fun LoginScreenContent(
                         manualHint = "未检测到完整登录凭证（${authKeys.joinToString("/")}）——请先在页面完成登录再点此按钮"
                     }
                 },
+                shape = RoundedCornerShape(Metrics.tile),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = Metrics.screenPad, vertical = Metrics.gapSmall),
             ) {
                 Text("我已完成登录")
             }
@@ -150,7 +170,7 @@ internal fun LoginScreenContent(
                     text = manualHint,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = Metrics.screenPad, vertical = 4.dp),
                 )
             }
         }
@@ -158,11 +178,8 @@ internal fun LoginScreenContent(
 }
 
 /**
- * 多域 Cookie 合并采集（v5.1.1）。
- *
- * 顺序：PanCatalog domains 先、登录页 host 最后（更精确域的值
- * 覆盖同键）——夸克 __puus 种在 pan.quark.cn，只查 quark.cn 会
- * 拿不全（v5.1.0 空 Cookie 带去 API 即 401/空列表的根因）。
+ * 多域 Cookie 合并采集。
+ * 顺序：PanCatalog domains 先、登录页 host 最后（更精确域的值覆盖同键）。
  */
 private fun collectCookie(domains: List<String>): String? {
     val cm = CookieManager.getInstance()
@@ -191,7 +208,7 @@ private val DESKTOP_UA =
 @Preview(showBackground = true)
 @Composable
 private fun LoginScreenPreview() {
-    MaterialTheme {
+    AppTheme {
         LoginScreenContent(
             panName = "夸克网盘",
             loginUrl = "https://pan.quark.cn/",

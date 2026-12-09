@@ -6,14 +6,17 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.ManageAccounts
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -21,28 +24,34 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.panboost.core.domain.AccountEntry
 import org.panboost.core.domain.PanCatalog
+import org.panboost.core.ui.design.AppTheme
+import org.panboost.core.ui.design.AppTopBar
+import org.panboost.core.ui.design.BadgeTone
+import org.panboost.core.ui.design.BrandGradient
+import org.panboost.core.ui.design.GradientHeroCard
+import org.panboost.core.ui.design.IconBadge
+import org.panboost.core.ui.design.Metrics
+import org.panboost.core.ui.design.SoftCard
+import org.panboost.core.ui.design.StatusBadge
 
 /**
- * 账号管理屏（v4.3.0：v3.2.8 账簿原生等价）。
+ * 账号管理屏 —— 卡片式重构。
  *
- * 18 网盘宫格：已登录徽标（特征键验证）/未验证徽标（Cookie
- * 已存但登录态不存 Cookie 的网盘）；点卡片去登录页；卡片上
- * "删除""粘贴"操作（手动粘贴 Cookie 是 WebView 登录失败的
- * 兜底路径——v3.2.8 同款语义）。
+ * 18 网盘宫格卡片：已登录徽标 / 未验证徽标；点卡片去登录；
+ * 卡片上「粘贴 / 删除」操作（手动 Cookie 兜底）。
  */
 @Composable
 fun AccountsScreen(
@@ -67,7 +76,6 @@ fun AccountsScreen(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AccountsScreenContent(
     uiState: AccountsUiState,
@@ -78,31 +86,30 @@ internal fun AccountsScreenContent(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("账号（已验证 ${uiState.verifiedCount}）") },
-                actions = {
-                    TextButton(onClick = onOpenLogs) { Text("日志") }
-                },
-            )
+            AppTopBar(title = "账号") {
+                TextButton(onClick = onOpenLogs) { Text("日志") }
+            }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
+        containerColor = MaterialTheme.colorScheme.background,
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = Metrics.screenPad),
         ) {
-            Text(
-                text = "点网盘卡片登录；「粘贴」为手动 Cookie 兜底（登录页打不开时在浏览器登录后复制 Cookie 粘贴）",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = 8.dp),
+            GradientHeroCard(
+                title = "已验证 ${uiState.verifiedCount} 个网盘",
+                subtitle = "点卡片登录 · 粘贴 Cookie 为登录页打不开时的兜底方式",
+                icon = Icons.Filled.ManageAccounts,
+                gradient = BrandGradient.primary,
             )
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(Metrics.gap),
+                verticalArrangement = Arrangement.spacedBy(Metrics.gap),
+                modifier = Modifier.padding(top = Metrics.gap),
             ) {
                 items(uiState.entries, key = { it.pan.key }) { entry ->
                     AccountCard(
@@ -120,7 +127,7 @@ internal fun AccountsScreenContent(
         val panName = PanCatalog.byKey(uiState.pasteDialogFor!!)?.name.orEmpty()
         AlertDialog(
             onDismissRequest = { onIntent(AccountsIntent.ClosePasteDialog) },
-            title = { Text("粘贴 Cookie（$panName）") },
+            title = { Text("粘贴 Cookie（$panName）", fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
                     value = uiState.pasteValue,
@@ -128,13 +135,15 @@ internal fun AccountsScreenContent(
                     label = { Text("浏览器登录后复制的完整 Cookie 串") },
                     minLines = 3,
                     maxLines = 6,
+                    shape = RoundedCornerShape(Metrics.tile),
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
             confirmButton = {
-                TextButton(
+                Button(
                     onClick = { onIntent(AccountsIntent.SavePaste) },
                     enabled = uiState.pasteValue.isNotBlank(),
+                    shape = RoundedCornerShape(Metrics.tile),
                 ) { Text("保存") }
             },
             dismissButton = {
@@ -153,56 +162,49 @@ private fun AccountCard(
     onRemove: () -> Unit,
     onPaste: () -> Unit,
 ) {
-    Card(
+    SoftCard(
         onClick = onClick,
-        colors = CardDefaults.cardColors(
-            containerColor = if (entry.verified) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant
-            }
-        ),
+        containerColor = if (entry.verified) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = entry.pan.name,
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = when {
-                        entry.verified -> "已登录"
-                        entry.hasCookie -> "未验证"
-                        else -> "未登录"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (entry.verified) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
+                icon = Icons.Filled.Cloud,
+                size = 40,
+                tint = if (entry.verified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                container = if (entry.verified) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant,
+            )
+            Column(modifier = Modifier.weight(1f).padding(start = 10.dp)) {
+                Text(entry.pan.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        }
+        StatusBadge(
+            text = when {
+                entry.verified -> "已登录"
+                entry.hasCookie -> "未验证"
+                else -> "未登录"
+            },
+            tone = when {
+                entry.verified -> BadgeTone.Success
+                entry.hasCookie -> BadgeTone.Warning
+                else -> BadgeTone.Neutral
+            },
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(Metrics.gapSmall)) {
+            AssistChip(
+                onClick = onPaste,
+                shape = RoundedCornerShape(Metrics.pill),
+                label = { Text("粘贴", style = MaterialTheme.typography.labelSmall) },
+            )
+            if (entry.hasCookie) {
                 AssistChip(
-                    onClick = onPaste,
-                    label = { Text("粘贴", style = MaterialTheme.typography.labelSmall) },
+                    onClick = onRemove,
+                    shape = RoundedCornerShape(Metrics.pill),
+                    label = { Text("删除", style = MaterialTheme.typography.labelSmall) },
                 )
-                if (entry.hasCookie) {
-                    AssistChip(
-                        onClick = onRemove,
-                        label = { Text("删除", style = MaterialTheme.typography.labelSmall) },
-                    )
-                }
             }
         }
     }
@@ -211,7 +213,7 @@ private fun AccountCard(
 @Preview(showBackground = true)
 @Composable
 private fun AccountsScreenPreview() {
-    MaterialTheme {
+    AppTheme {
         AccountsScreenContent(
             uiState = AccountsUiState(
                 entries = PanCatalog.all.take(6).mapIndexed { i, pan ->

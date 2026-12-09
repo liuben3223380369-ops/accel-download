@@ -10,6 +10,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":core:ui"))
     implementation(project(":core:logging"))
 
     implementation(libs.androidx.lifecycle.runtime.compose)

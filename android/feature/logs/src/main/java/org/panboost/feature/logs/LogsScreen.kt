@@ -1,17 +1,20 @@
 package org.panboost.feature.logs
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -22,19 +25,20 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.panboost.core.logging.AppLog
+import org.panboost.core.ui.design.AppTopBar
+import org.panboost.core.ui.design.BadgeTone
+import org.panboost.core.ui.design.Metrics
+import org.panboost.core.ui.design.SoftCard
+import org.panboost.core.ui.design.StatusBadge
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * 日志屏（v5.0.0：v3.2.8「日志」屏原生等价）。
+ * 日志屏 —— 卡片式重构。
  *
- * 环形缓冲 500 条实时滚动（自动跟底）；ERROR 红 / WARN 橙 /
- * INFO 常色。完整文件位于
- * /Android/data/org.panboost.app/files/logs/app-YYYYMMDD.log
- * （按天轮转保留 7 天，文件管理器可取回反馈）。
+ * 环形缓冲 500 条实时滚动（自动跟底）；ERROR 红 / WARN 橙 / INFO 常色。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LogsScreen(
     viewModel: LogsViewModel = hiltViewModel(),
@@ -44,25 +48,28 @@ fun LogsScreen(
     LaunchedEffect(entries.size) {
         if (entries.isNotEmpty()) listState.animateScrollToItem(entries.size - 1)
     }
-    Scaffold(topBar = { TopAppBar(title = { Text("日志（${entries.size}）") }) }) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-        ) {
-            Text(
-                text = "完整日志：Android/data/org.panboost.app/files/logs/app-日期.log（保留 7 天）",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            )
+    Scaffold(
+        topBar = { AppTopBar(title = "运行日志（${entries.size}）") },
+        containerColor = MaterialTheme.colorScheme.background,
+    ) { padding ->
+        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            SoftCard(modifier = Modifier.padding(horizontal = Metrics.screenPad, vertical = Metrics.gap)) {
+                Text(
+                    "完整日志位于 Android/data/org.panboost.app/files/logs/，按天轮转保留 7 天，可用文件管理器取回反馈。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(Metrics.gapSmall),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    horizontal = Metrics.screenPad,
+                    vertical = Metrics.gapSmall,
+                ),
             ) {
-                items(entries) { e ->
-                    LogRow(e)
-                }
+                items(entries) { e -> LogRow(e) }
             }
         }
     }
@@ -71,18 +78,29 @@ fun LogsScreen(
 @Composable
 private fun LogRow(e: AppLog.Entry) {
     val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(e.time))
-    val color = when (e.level) {
-        "ERROR" -> MaterialTheme.colorScheme.error
-        "WARN" -> androidx.compose.ui.graphics.Color(0xFFB45309)
-        else -> MaterialTheme.colorScheme.onSurface
+    val tone: BadgeTone
+    val textColor: androidx.compose.ui.graphics.Color
+    when (e.level) {
+        "ERROR" -> { tone = BadgeTone.Error; textColor = MaterialTheme.colorScheme.error }
+        "WARN" -> { tone = BadgeTone.Warning; textColor = org.panboost.core.ui.design.AuroraPalette.Warning }
+        else -> { tone = BadgeTone.Neutral; textColor = MaterialTheme.colorScheme.onSurface }
     }
-    Text(
-        text = "$time ${e.level} [${e.tag}] ${e.msg}",
-        fontFamily = FontFamily.Monospace,
-        fontSize = 11.sp,
-        color = color,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 2.dp),
-    )
+    SoftCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Metrics.gapSmall),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            Text(time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            StatusBadge(text = e.level, tone = tone)
+            Text(e.tag, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        }
+        Text(
+            e.msg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            color = textColor,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }
