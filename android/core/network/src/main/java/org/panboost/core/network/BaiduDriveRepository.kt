@@ -30,6 +30,7 @@ import javax.inject.Singleton
 class BaiduDriveRepository @Inject constructor(
     private val accounts: AccountRepository,
     private val appLog: org.panboost.core.logging.AppLog,
+    private val webApi: BaiduWebViewApi,
 ) : DriveRepository {
 
     private val client = OkHttpClient.Builder()
@@ -97,11 +98,7 @@ class BaiduDriveRepository @Inject constructor(
 
     private suspend fun doGet(path: String, query: Map<String, String>, ck: String): String =
         withContext(Dispatchers.IO) {
-            val url = buildString {
-                append(BASE).append(path)
-                append("?app_id=$APP_ID&clienttype=0&web=1")
-                query.forEach { (k, v) -> append("&$k=").append(android.net.Uri.encode(v)) }
-            }
+            val url = buildUrl(path, query)
             client.newCall(baseHeaders(ck).url(url).get().build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val hint = when (resp.code) {
@@ -116,6 +113,28 @@ class BaiduDriveRepository @Inject constructor(
             }
         }
 
+    private fun buildUrl(path: String, query: Map<String, String>): String = buildString {
+        append(BASE).append(path)
+        append("?app_id=$APP_ID&clienttype=0&web=1")
+        query.forEach { (k, v) -> append("&$k=").append(android.net.Uri.encode(v)) }
+    }
+
+    /**
+     * v0.8：双通道 GET——OkHttp 先行（快），被百度风控拒（errno≠0 或
+     * HTTP 异常）时自动切 WebView 直连（真实浏览器内核调 API，
+     * Cookie/标头/TLS 指纹全原生，风控无从分辨）。
+     */
+    private suspend fun apiGet(path: String, query: Map<String, String>, ck: String): JSONObject {
+        try {
+            val root = get(path, query, ck)
+            if (root.optInt("errno", 0) == 0) return root
+            appLog.warn("drive", "[baidu] OkHttp errno=${root.optInt("errno", -1)} $path → 切 WebView 通道")
+        } catch (e: Exception) {
+            appLog.warn("drive", "[baidu] OkHttp 异常 $path → 切 WebView 通道：${e.message?.take(60)}")
+        }
+        return JSONObject(webApi.getJson(buildUrl(path, query)))
+    }
+
     /** 会话参数提取（bdstoken/uk/sk——Cookie 有效时返回）。 */
     private suspend fun ensureSession() {
         val currentCookie = cookie()
@@ -128,11 +147,11 @@ class BaiduDriveRepository @Inject constructor(
         bdstoken = ""
         sk = ""
         sessionCookie = currentCookie
-        val body = doGet(
+        val body = apiGet(
             "/api/gettemplatevariable",
             mapOf("fields" to "[\"bdstoken\",\"uk\",\"sk\"]"),
             currentCookie,
-        )
+        ).toString()
         val root = JSONObject(body)
         // 双形态：records[0] 或 result
         val rec = root.optJSONArray("records")?.optJSONObject(0)
@@ -194,7 +213,7 @@ class BaiduDriveRepository @Inject constructor(
             for ((label, ck) in variants) {
                 if (ck.isBlank()) continue
                 try {
-                    val out = listWithCookie(dir, ck)
+                    val out = listViaOkHttp(dir, ck)
                     if (label != "合并") {
                         accounts.setCookie("baidu", ck)
                         appLog.info("drive", "[baidu] $label Cookie 实测有效——已固化到账簿")
@@ -209,32 +228,40 @@ class BaiduDriveRepository @Inject constructor(
                     )
                 }
             }
-            // v0.6：梯子全灭——把聚焦体检附进错误消息（UI 直接可见）
+
+            // v0.8：OkHttp 梯子全灭 → WebView 直连（真实浏览器内核发请求，
+            // CookieManager 罐自动带全、标头/TLS 指纹全原生——风控无从分辨）
+            try {
+                val out = listViaWebView(dir)
+                appLog.info("drive", "[baidu] WebView 直连成功——百度风控只拒 OkHttp 层请求")
+                return@withContext out
+            } catch (e: BaiduListException) {
+                lastErr = e
+                appLog.warn("drive", "[baidu] WebView 通道也被拒 errno=${e.errno}——凭证本身无效")
+            } catch (e: Exception) {
+                appLog.warn("drive", "[baidu] WebView 通道异常：${e.message?.take(80)}")
+            }
+
+            // 全通道被拒——聚焦体检附进错误消息（UI 直接可见）
             val diag = "${authDiag("快照", snapshot)}；${authDiag("实时", live)}"
             appLog.warn("drive", "[baidu] 凭证体检：$diag")
             val advice = if (diag.contains("缺失")) {
                 "STOKEN/BDUSS 缺失——请到「账号」页重新登录百度（登录完成后停留几秒再返回）或粘贴包含 STOKEN 的完整 Cookie"
             } else {
-                "BDUSS/STOKEN 都在但仍被拒——凭证已失效或被风控，请到「账号」页删除百度后重新登录"
+                "凭证齐全仍被拒——请到「账号」页删除百度后重新登录，若反复出现请导出日志反馈"
             }
             throw lastErr?.let {
                 IllegalStateException("${it.message}——凭证体检：$diag。$advice")
             } ?: IllegalStateException("百度列表失败——凭证体检：$diag。$advice")
         }
 
-    private suspend fun listWithCookie(dir: String, ck: String): List<DriveFile> {
+    private suspend fun listViaOkHttp(dir: String, ck: String): List<DriveFile> {
         val out = ArrayList<DriveFile>()
         var page = 1
         while (true) {
             val root = get(
                 "/youth/api/list",
-                mapOf(
-                    "dir" to dir,
-                    "page" to page.toString(),
-                    "num" to "1000",
-                    "order" to "name",
-                    "desc" to "0",
-                ),
+                listQuery(dir, page),
                 ck,
             )
             val errno = root.optInt("errno", -1)
@@ -243,36 +270,63 @@ class BaiduDriveRepository @Inject constructor(
                 appLog.warn("drive", "[baidu] list errno=$errno show_msg=$showMsg")
                 throw BaiduListException(errno, showMsg)
             }
-            val list = root.optJSONArray("list") ?: break
-            if (list.length() == 0) break
-            for (i in 0 until list.length()) {
-                list.optJSONObject(i)?.let { o ->
-                    out.add(
-                        DriveFile(
-                            // v7.4.1：fid 存 path（百度 dir 参数用路径，
-                            // 子目录浏览传 path；下载时 filemetas 接受 path）
-                            fid = o.optString("path"),
-                            name = o.optString("server_filename"),
-                            size = o.optLong("size"),
-                            isDir = o.optInt("isdir") == 1,
-                            updatedAt = "",
-                        )
-                    )
-                }
-            }
-            if (list.length() < 1000) break
+            if (parseListPage(root, out) < 1000) break
             page++
         }
         return out
+    }
+
+    /** v0.8：WebView 直连列表（真实浏览器内核调 API）。 */
+    private suspend fun listViaWebView(dir: String): List<DriveFile> {
+        val out = ArrayList<DriveFile>()
+        var page = 1
+        while (true) {
+            val root = JSONObject(webApi.getJson(buildUrl("/youth/api/list", listQuery(dir, page))))
+            val errno = root.optInt("errno", -1)
+            if (errno != 0) throw BaiduListException(errno, root.optString("show_msg"))
+            if (parseListPage(root, out) < 1000) break
+            page++
+        }
+        return out
+    }
+
+    private fun listQuery(dir: String, page: Int) = mapOf(
+        "dir" to dir,
+        "page" to page.toString(),
+        "num" to "1000",
+        "order" to "name",
+        "desc" to "0",
+    )
+
+    /** 解析一页 list 响应，追加到 out，返回本页条数。 */
+    private fun parseListPage(root: JSONObject, out: ArrayList<DriveFile>): Int {
+        val list = root.optJSONArray("list") ?: return 0
+        for (i in 0 until list.length()) {
+            list.optJSONObject(i)?.let { o ->
+                out.add(
+                    DriveFile(
+                        // v7.4.1：fid 存 path（百度 dir 参数用路径，
+                        // 子目录浏览传 path；下载时 filemetas 接受 path）
+                        fid = o.optString("path"),
+                        name = o.optString("server_filename"),
+                        size = o.optLong("size"),
+                        isDir = o.optInt("isdir") == 1,
+                        updatedAt = "",
+                    )
+                )
+            }
+        }
+        return list.length()
     }
 
     override suspend fun getDownloadUrl(fid: String): String =
         withContext(Dispatchers.IO) {
             ensureSession()
             // 先按 fid 查文件元数据（path/md5）——用 filemetas
-            val root = get(
+            val root = apiGet(
                 "/api/filemetas",
                 mapOf("target" to "[\"$fid\"]", "dlink" to "1", "web" to "5"),
+                cookie(),
             )
             val info = root.optJSONArray("info")?.optJSONObject(0)
             val path = info?.optString("path").orEmpty()
@@ -287,7 +341,7 @@ class BaiduDriveRepository @Inject constructor(
             val now = System.currentTimeMillis().toString()
             val rand = sha1Hex("$uk$sk${now}0")
             val sign = md5Hex("${md5}_${uk}_${fsId}_$now")
-            val dl = get(
+            val dl = apiGet(
                 "/youth/api/locatedownload",
                 mapOf(
                     "devuid" to "0",
@@ -297,6 +351,7 @@ class BaiduDriveRepository @Inject constructor(
                     "sign" to sign,
                     "time" to now,
                 ),
+                cookie(),
             )
             var url = dl.optString("url")
             if (url.isEmpty()) {
@@ -322,15 +377,15 @@ class BaiduDriveRepository @Inject constructor(
         val ck = CookieKit.sanitize(cookie)
         if (ck.isBlank()) return CookieVerifyResult(false, "没有解析到有效 Cookie 键值", true)
         return try {
-            val root = get("/youth/api/list", mapOf("dir" to "/", "page" to "1", "num" to "1"), ck)
+            // apiGet 双通道：OkHttp 被风控拒时自动切 WebView 直连
+            val root = apiGet("/youth/api/list", mapOf("dir" to "/", "page" to "1", "num" to "1"), ck)
             val errno = root.optInt("errno", -1)
-            val showMsg = root.optString("show_msg")
             if (errno == 0) {
                 CookieVerifyResult(true, "实测有效", true)
             } else {
                 CookieVerifyResult(
                     false,
-                    "实测无效：百度提示「${showMsg.ifBlank { "errno=$errno" }}」",
+                    "实测无效：百度提示「${root.optString("show_msg").ifBlank { "errno=$errno" }}」",
                     true,
                 )
             }
@@ -349,7 +404,8 @@ class BaiduDriveRepository @Inject constructor(
         MessageDigest.getInstance("MD5").digest(s.toByteArray())
             .joinToString("") { "%02x".format(it) }
 
-    private companion object {
+    // internal：BaiduWebViewApi 的离屏 WebView 用同一 UA（指纹一致）
+    internal companion object {
         const val BASE = "https://pan.baidu.com"
         const val APP_ID = "250528"
         const val UA =
