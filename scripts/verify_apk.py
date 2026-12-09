@@ -44,6 +44,9 @@ ALLOWED_PERMISSIONS_PREFIXES = (
     "android.permission.BIND_JOB_SERVICE",
     "android.permission.DUMP",
     "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+    # v0.7：日志存 TXT——仅 Android 9- 需要（manifest 限 maxSdkVersion=28）；
+    # 10+ 走 MediaStore.Downloads 免权限
+    "android.permission.WRITE_EXTERNAL_STORAGE",
 )
 
 CLASSISH = re.compile(r"^[a-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*\.[A-Z][A-Za-z0-9_]*$")

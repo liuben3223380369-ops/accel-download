@@ -78,6 +78,15 @@ class BaiduDriveRepository @Inject constructor(
         .header("Origin", BASE)
         .header("Referer", "$BASE/youth/pan/main#/index?category=all")
         .header("X-Requested-With", "XMLHttpRequest")
+        // v0.7：百度 2023Q3 起边缘 WAF 强校验 Sec-Fetch-* 与
+        // sec-ch-ua（真机实锤：Cookie 全齐仍 errno=-6）——
+        // 补齐 Chromium 自动携带的全套现代标头，伪装成真浏览器
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("sec-ch-ua", "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\"")
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", "\"Windows\"")
         .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
 
     private suspend fun get(path: String, query: Map<String, String>): JSONObject =

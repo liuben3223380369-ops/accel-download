@@ -52,11 +52,43 @@ fun LogsScreen(
     }
     Scaffold(
         topBar = {
+            // v0.7：分享（发微信/邮件）+ 存 TXT（落到系统下载目录）
+            // 双通道。Android 10+ MediaStore 免权限；9- 需存储权限。
+            val legacyPermission = androidx.activity.compose.rememberLauncherForActivityResult(
+                androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+            ) { granted ->
+                if (granted) {
+                    val path = viewModel.exportToTxtFile()
+                    android.widget.Toast.makeText(
+                        context,
+                        path?.let { "已保存：$it" } ?: "保存失败——请改用「分享」导出",
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    android.widget.Toast.makeText(
+                        context,
+                        "未授予存储权限——请改用「分享」导出",
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
             AppTopBar(title = "运行日志（${entries.size}）") {
                 TextButton(
                     onClick = {
-                        // v0.6：导出走系统分享面板——Android 11+ 受限存储
-                        // 下文件管理器进不去 Android/data/，分享是唯一通路
+                        if (android.os.Build.VERSION.SDK_INT >= 29) {
+                            val path = viewModel.exportToTxtFile()
+                            android.widget.Toast.makeText(
+                                context,
+                                path?.let { "已保存：$it" } ?: "保存失败——请改用「分享」导出",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            legacyPermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        }
+                    },
+                ) { Text("存TXT") }
+                TextButton(
+                    onClick = {
                         val text = viewModel.exportLogs()
                         val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
                             type = "text/plain"
@@ -72,7 +104,7 @@ fun LogsScreen(
                             )
                         }
                     },
-                ) { Text("导出") }
+                ) { Text("分享") }
             }
         },
         containerColor = MaterialTheme.colorScheme.background,
@@ -80,7 +112,7 @@ fun LogsScreen(
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
             SoftCard(modifier = Modifier.padding(horizontal = Metrics.screenPad, vertical = Metrics.gap)) {
                 Text(
-                    "右上角「导出」可把完整日志（按天落盘，保留 7 天）分享到微信 / 邮件 / 文件管理器。",
+                    "「分享」发到微信/邮件；「存TXT」直接落到系统下载目录（Android 10+ 免权限）。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

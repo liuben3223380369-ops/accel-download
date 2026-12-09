@@ -28,6 +28,9 @@ class LogsViewModel @Inject constructor(
     /** v0.6：导出全量日志文本（日志屏「导出」按钮 → 分享面板）。 */
     fun exportLogs(): String = appLog.exportText()
 
+    /** v0.7：存为 TXT 到系统下载目录（返回位置描述，失败 null）。 */
+    fun exportToTxtFile(): String? = appLog.exportToFile()
+
     init {
         viewModelScope.launch {
             while (isActive) {

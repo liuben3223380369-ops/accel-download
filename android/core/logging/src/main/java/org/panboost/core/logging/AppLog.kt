@@ -89,6 +89,44 @@ class AppLog @Inject constructor(
         }
     }
 
+    /**
+     * v0.7：导出为 TXT 文件到系统下载目录（日志屏「存 TXT」）。
+     *
+     * Android 10+：MediaStore.Downloads 写入——无需任何存储权限；
+     * Android 9-：写公共 Download 目录（调用方需已请求
+     * WRITE_EXTERNAL_STORAGE 运行时权限）。
+     * 返回人类可读的位置描述；失败返回 null。
+     */
+    fun exportToFile(): String? {
+        val text = exportText()
+        val name = "panboost-log-" +
+                SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".txt"
+        return try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+                }
+                val uri = context.contentResolver.insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    values,
+                ) ?: return null
+                context.contentResolver.openOutputStream(uri)?.use {
+                    it.write(text.toByteArray(Charsets.UTF_8))
+                } ?: return null
+                "下载（系统下载目录）/$name"
+            } else {
+                val dir = android.os.Environment
+                    .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+                val f = java.io.File(dir, name)
+                f.writeText(text, Charsets.UTF_8)
+                f.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun write(level: String, tag: String, msg: String) {
         val now = System.currentTimeMillis()
         val entry = Entry(now, level, tag, msg.take(300))
