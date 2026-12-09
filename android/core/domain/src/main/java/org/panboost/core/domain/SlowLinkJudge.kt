@@ -1,0 +1,60 @@
+package org.panboost.core.domain
+
+/**
+ * 慢链判定（纯函数，无 I/O、无状态，可单测）。
+ *
+ * ## 修的是什么
+ *
+ * v6.4.0 起用「单块吞吐 < 64KB/s → 这条直链进黑名单」。这个阈值是在
+ * **低并发**（8~16 线程）时代定的：那时一个块独占整条链，块速≈链速，
+ * 64KB/s 确实意味着链被限速。
+ *
+ * v8.1.0 起按云析模式固定高并发（UC 256、夸克最高 512），一条链同时
+ * 承载上百个块，每块只能摊到「整链带宽 ÷ 并发数」。UC 总带宽 7~8MB/s
+ * ÷ 256 ≈ 30KB/s/块——**这是健康的正常值**，却被旧阈值判成慢链。
+ * 真机日志（日志 #35）：两条直链先后以 48KB/s、33KB/s 进黑名单，
+ * 链池耗尽后速度塌到几百 KB/s，用户取消。
+ *
+ * 根因：把「单块吞吐」当成「整链质量」。并发越高，单块越慢，但整链
+ * 吞吐未变。判据必须随**每链并发数**缩放，否则高并发必然误杀。
+ *
+ * ## 正确判据
+ *
+ * 单块的「公平份额」= 该网盘实测总带宽 ÷ 每条链的并发块数。只有明显
+ * 低于公平份额（[RATIO]）才算真慢链。同时设一个绝对下限 [FLOOR_BPS]，
+ * 极低并发时仍保留原来的绝对保护。
+ */
+object SlowLinkJudge {
+
+    /** 单块吞吐需低于公平份额的这个比例才判慢。 */
+    const val RATIO = 0.4
+
+    /** 绝对下限：任何并发下低于 16KB/s 的单块都值得警惕。 */
+    const val FLOOR_BPS = 16L * 1024
+
+    /**
+     * 判定一条链是否真慢。
+     *
+     * @param blockBps 刚完成的这一块测得的吞吐（B/s）
+     * @param chainBandwidthBps 该网盘实测总带宽（B/s），见 [PanBudget]
+     * @param blocksPerChain 每条直链当前的并发块数 = 总并发 / 链数
+     * @return true 表示应拉黑
+     */
+    fun isSlow(blockBps: Long, chainBandwidthBps: Long, blocksPerChain: Int): Boolean {
+        if (blockBps <= 0) return true
+        val n = blocksPerChain.coerceAtLeast(1)
+        val fairShare = (chainBandwidthBps / n).coerceAtLeast(FLOOR_BPS)
+        return blockBps < maxOf(FLOOR_BPS, (fairShare * RATIO).toLong())
+    }
+
+    /**
+     * 该网盘的实测总带宽（B/s）。取自 PanBudget 的并发拐点 × 每连接经验带宽。
+     * 未测过的网盘返回 0——调用方应据此跳过慢链判定（宁可不动，不误杀）。
+     */
+    fun chainBandwidthBps(panKey: String?): Long = when (panKey?.trim()?.lowercase()) {
+        "quark" -> 20L * 1024 * 1024   // 按账号，512 条 20+MB/s
+        "uc" -> 7L * 1024 * 1024        // 单 IP 7~8MB/s
+        "alipan" -> 2_600L * 1024       // 单 IP 2.5~2.7MB/s
+        else -> 0L
+    }
+}
