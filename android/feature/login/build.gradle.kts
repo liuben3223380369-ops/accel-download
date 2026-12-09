@@ -12,6 +12,8 @@ android {
 dependencies {
     implementation(project(":core:ui"))
     implementation(project(":core:network"))
+    // v0.14：登录入库日志（AppLog）
+    implementation(project(":core:logging"))
 
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)

@@ -50,7 +50,8 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * 引擎规格（对齐 panboost.py MultiThreadDownloader 并逐项补强）：
  * - **线程 512 默认 / 1024 上限**（BLOCKS_PER_WORKER=8：任务分成
- *   threads×8 块，块大小 clamp [512KB, 64MB]）
+ *   threads×8 块，块大小 clamp [4MB, 64MB]——v0.14 块下限从 512KB
+ *   提到 4MB，请求数降 8 倍，单连接有足够时间吃满稳态吞吐）
  * - **auto 线程**：三档分档 + >64MB 阶梯探针（1/8/64/512 找吞吐拐点）
  * - **断点续传**：块粒度 part 文件 + **块内续传**（v7.5.0：重试
  *   从块内已下字节继续，不再整块重拉）
@@ -114,6 +115,42 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
 
     /** 运行中累计命中 RANGE_IGNORED 的块数（跨 worker 共享）。 */
     private val rangeIgnoredHits = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * 任务级进度闸门（v0.14）。
+     *
+     * 进度 IPC 上报与日志写必须是**任务级**节流：旧实现节流变量是
+     * worker 局部量，512 个 worker 各自每 400ms 上报一次 = 每秒
+     * 上千次 WorkManager IPC + 每秒上百条重复日志（真机日志一秒
+     * 200 条「进度 54%」实锤）。IPC 风暴挤占 CPU/主线程，是
+     * 高并发下载被拖慢的隐形元凶之一。
+     */
+    private val progressGate = ProgressGate()
+
+    /** 全局进度闸门：所有 worker 共享，保证任一时刻全局至多一次放行。 */
+    private class ProgressGate {
+        private val lock = Any()
+        private var lastReport = 0L
+        private var lastLog = 0L
+
+        fun mayReport(now: Long): Boolean = synchronized(lock) {
+            if (now - lastReport >= REPORT_INTERVAL_MS) {
+                lastReport = now
+                true
+            } else {
+                false
+            }
+        }
+
+        fun mayLog(now: Long): Boolean = synchronized(lock) {
+            if (now - lastLog >= PROGRESS_LOG_MS) {
+                lastLog = now
+                true
+            } else {
+                false
+            }
+        }
+    }
 
     /** 失败结果带 fileName（v5.3.2：历史记录不再回退 panboost.bin）。 */
     private fun fail(fileName: String): Result = Result.failure(
@@ -286,8 +323,8 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             )
         }
 
-        // ---- 块模型（v6.5.0：回归 v3.2.8 引擎规格——threads×8 块，
-        // 512KB~64MB 自适应；1024 线程时 512MB 文件=8192 块/每线程 8 块） ----
+        // ---- 块模型（v0.14：threads×8 块，4MB~64MB 自适应；
+        // 块数受 MIN_PIECE 顶起后 workers=min(threads, nblocks) 自然收缩） ----
         val block = (total / (threads.toLong() * BLOCKS_PER_WORKER))
             .coerceIn(MIN_PIECE, MAX_PIECE)
         val nblocks = ((total + block - 1) / block).toInt()
@@ -412,6 +449,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                             client, linkPool, referer, cookieOf, dlUa, workers, total, block,
                             nblocks, dir, cursor, doneBytes, speedTracker, aimd,
                             budget, rank, textTarget, inflight, pan?.key.orEmpty(),
+                            gate = progressGate,
                         )
                     }
                 }.awaitAll()
@@ -679,9 +717,8 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         expectsText: Boolean,
         inflight: java.util.concurrent.ConcurrentHashMap<String, BlockSlot>,
         panKey: String = "",
+        gate: ProgressGate? = null,
     ) {
-        val lastReport = AtomicLong(0)
-        val lastLog = AtomicLong(0)
         while (!isStopped) {
             // v7.8.0：一旦确认服务端忽略 Range，全部 worker 立即收工，
             // 由 doWork 改走单流——继续派块只会再撞出一堆 200
@@ -812,14 +849,16 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             // v7.6.0：AIMD 加性增长（慢启动阶段由 onTick 推进）
             aimd.onSuccess()
             // v5.5.0：进度节流（setProgress 是 WorkManager IPC）
+            // v0.14：节流必须**任务级全局**——旧实现 lastReport/lastLog
+            // 是 worker 局部变量，512 个 worker 各自节流 = 每秒上千次
+            // IPC 上报 + 日志写（日志里一秒 200 条重复「进度 54%」的
+            // 根因），IPC 挤占 CPU/IO 本身就在拖慢下载
             val now = System.currentTimeMillis()
-            if (now - lastReport.get() >= REPORT_INTERVAL_MS) {
-                lastReport.set(now)
+            if (gate?.mayReport(now) != false) {
                 reportProgress(doneBytes.get(), total, speedTracker.rate())
             }
-            // v6.2.1：5s 周期进度日志（速度/百分比/并发）
-            if (now - lastLog.get() >= PROGRESS_LOG_MS) {
-                lastLog.set(now)
+            // v6.2.1：周期进度日志（速度/百分比/并发）——同上一把全局闸
+            if (gate?.mayLog(now) != false) {
                 val done = doneBytes.get()
                 val pct = if (total > 0) done * 100 / total else 0
                 appLog.info(
@@ -1917,7 +1956,12 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
 
         // v3.2.8 引擎块模型常量
         const val BLOCKS_PER_WORKER = 8
-        const val MIN_PIECE = 512L * 1024
+        // v0.14：块下限 512KB → 4MB。512 线程 × 512KB 块 = 每连接
+        // 只拉半兆就换请求，TCP 爬坡/TLS 复用红利率极低，且高频
+        // Range 小请求本身是 CDN 限速惩罚的触发器（真机日志：256
+        // 并发单连接仅 15~27KB/s）。4MB 块让单连接有足够时间吃满
+        // 稳态吞吐，请求数同步降 8 倍；大文件仍被 MAX_PIECE 64MB 封顶。
+        const val MIN_PIECE = 4L * 1024 * 1024
         // v6.0.0：对齐 OpenList PartSize=10MB
         const val MAX_PIECE = 64L * 1024 * 1024
         const val AUTO_TUNE_MIN_BYTES = 64L * 1024 * 1024

@@ -22,6 +22,7 @@ import javax.inject.Inject
 @HiltViewModel
 class LoginViewModel @Inject constructor(
     private val accounts: AccountRepository,
+    private val appLog: org.panboost.core.logging.AppLog,
     savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
 
@@ -44,11 +45,20 @@ class LoginViewModel @Inject constructor(
     /** WebView 采集到的 Cookie（特征键已由页面侧校验；入库前清洗）。 */
     fun onLoginCookie(cookie: String) {
         if (_uiState.value.loggedIn) return
+        // v0.14：登录入库落日志——「其他网盘不能登入」此前无任何日志可查
+        appLog.info(
+            "login",
+            "[${pan.key}] Cookie 入库 ${cookie.length} 字（特征键 ${pan.authKeys.joinToString("/")}）",
+        )
         accounts.setCookie(panKey, CookieKit.sanitize(cookie))
         _uiState.value = LoginUiState(
             loggedIn = true,
             loading = false,
             verified = accounts.isVerified(panKey, accounts.getCookie(panKey)),
+        )
+        appLog.info(
+            "login",
+            "[${pan.key}] 登录态判定：verified=${_uiState.value.verified}",
         )
     }
 
@@ -59,7 +69,18 @@ class LoginViewModel @Inject constructor(
      */
     fun onLoginToken(storageJson: String) {
         if (_uiState.value.loggedIn) return
-        val token = extractToken(storageJson) ?: return
+        val token = extractToken(storageJson)
+        if (token == null) {
+            // v0.14：提取失败必须留痕——用户看到「没反应」，日志里得知道
+            // 是 storage 扫描没拿到键还是键布局变了
+            appLog.warn(
+                "login",
+                "[${pan.key}] Token 提取失败——storage 扫描 ${storageJson.length} 字" +
+                        "（键：${storageJson.take(120)}）",
+            )
+            return
+        }
+        appLog.info("login", "[${pan.key}] Token 入库成功（${token.length} 字）")
         accounts.setToken(panKey, token)
         _uiState.value = LoginUiState(
             loggedIn = true,

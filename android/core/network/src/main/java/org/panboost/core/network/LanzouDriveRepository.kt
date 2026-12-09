@@ -120,12 +120,19 @@ class LanzouDriveRepository @Inject constructor(
             .build()
         val body = client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
+                appLog.error("net", "[lanzou] POST doupload.php → HTTP ${resp.code}")
                 throw IllegalStateException("蓝奏云 API HTTP ${resp.code}")
             }
             resp.body?.string() ?: ""
         }
         val root = JSONObject(body)
         val zt = root.optInt("zt", -1)
+        // v0.14：私有 client 不走全局拦截器——这里手动打日志消除盲区
+        appLog.info(
+            "net",
+            "[lanzou] POST doupload.php task=${form["task"]} → zt=$zt" +
+                    if (zt == 1) "" else " info=${root.optString("info").take(40)}",
+        )
         if (zt != 1) {
             throw IllegalStateException(
                 "蓝奏云 API 失败（zt=$zt ${root.optString("info").take(50)}）——登录可能已过期"
@@ -292,9 +299,20 @@ class LanzouDriveRepository @Inject constructor(
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) -> builder.header(k, v) }
         ck.takeIf { it.isNotBlank() }?.let { builder.header("Cookie", it) }
+        val started = System.currentTimeMillis()
         return client.newCall(builder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("蓝奏云页面 HTTP ${resp.code}")
-            resp.body?.string() ?: throw IllegalStateException("蓝奏云页面空响应")
+            // v0.14：私有 client 手动日志（不走全局拦截器，不打就是盲区）
+            if (!resp.isSuccessful) {
+                appLog.error("net", "[lanzou] GET ${url.takeAfterHost(48)} → HTTP ${resp.code}")
+                throw IllegalStateException("蓝奏云页面 HTTP ${resp.code}")
+            }
+            val body = resp.body?.string() ?: throw IllegalStateException("蓝奏云页面空响应")
+            appLog.info(
+                "net",
+                "[lanzou] GET ${url.takeAfterHost(48)} → ${resp.code} " +
+                        "${body.length}B（${System.currentTimeMillis() - started}ms）",
+            )
+            body
         }
     }
 
@@ -307,6 +325,12 @@ class LanzouDriveRepository @Inject constructor(
             "M", "MB" -> (n * 1024 * 1024).toLong()
             else -> 0L
         }
+    }
+
+    /** 日志用 URL 缩写：只留路径+查询（host 恒为 woozooo/lanzou 系，无信息量）。 */
+    private fun String.takeAfterHost(max: Int): String {
+        val idx = indexOf('/', 8)
+        return (if (idx >= 0) substring(idx) else "/").take(max)
     }
 
     // v0.11：UA 公开——下载引擎直链请求必须复用同一 UA（OpenList

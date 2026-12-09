@@ -25,6 +25,7 @@ import javax.inject.Singleton
 @Singleton
 class LanzouShareResolver @Inject constructor(
     private val acwSession: AcwSession,
+    private val appLog: org.panboost.core.logging.AppLog,
 ) : ShareRepository {
 
     private val client = OkHttpClient.Builder()
@@ -63,6 +64,7 @@ class LanzouShareResolver @Inject constructor(
                 ?: throw IllegalStateException("未提取到签名参数")
 
             // 3. POST /ajaxm.php → dom + url
+            val started = System.currentTimeMillis()
             val post = client.newCall(
                 Request.Builder()
                     .url("$base/ajaxm.php")
@@ -79,8 +81,17 @@ class LanzouShareResolver @Inject constructor(
                     .header("X-Requested-With", "XMLHttpRequest")
                     .build()
             ).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("接口请求失败(${resp.code})")
-                resp.body?.string() ?: throw IllegalStateException("接口响应空")
+                if (!resp.isSuccessful) {
+                    appLog.error("net", "[lanzou] POST ajaxm.php → HTTP ${resp.code}")
+                    throw IllegalStateException("接口请求失败(${resp.code})")
+                }
+                val body = resp.body?.string() ?: throw IllegalStateException("接口响应空")
+                appLog.info(
+                    "net",
+                    "[lanzou] POST ajaxm.php → ${resp.code} ${body.length}B" +
+                            "（${System.currentTimeMillis() - started}ms）",
+                )
+                body
             }
             val data = JSONObject(post)
             if (data.optInt("zt") != 1) {
@@ -127,16 +138,26 @@ class LanzouShareResolver @Inject constructor(
         }
     }
 
-    /** 单轮 GET（带上当前 acw 答案）。 */
+    /** 单轮 GET（带上当前 acw 答案；v0.14 手动日志——私有 client 无拦截器）。 */
     private fun doGet(url: String, headers: Map<String, String>): String {
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) -> builder.header(k, v) }
         if (acwSession.has()) {
             builder.header("Cookie", "acw_sc__v2=${acwSession.current()}")
         }
+        val started = System.currentTimeMillis()
         return client.newCall(builder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("页面请求失败(${resp.code})")
-            resp.body?.string() ?: throw IllegalStateException("页面响应空")
+            if (!resp.isSuccessful) {
+                appLog.error("net", "[lanzou] 分享解析 GET ${url.take(56)} → HTTP ${resp.code}")
+                throw IllegalStateException("页面请求失败(${resp.code})")
+            }
+            val body = resp.body?.string() ?: throw IllegalStateException("页面响应空")
+            appLog.info(
+                "net",
+                "[lanzou] 分享解析 GET ${url.take(56)} → ${resp.code} ${body.length}B" +
+                        "（${System.currentTimeMillis() - started}ms）",
+            )
+            body
         }
     }
 

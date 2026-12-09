@@ -127,12 +127,21 @@ class BaiduDriveRepository @Inject constructor(
     private suspend fun apiGet(path: String, query: Map<String, String>, ck: String): JSONObject {
         try {
             val root = get(path, query, ck)
-            if (root.optInt("errno", 0) == 0) return root
-            appLog.warn("drive", "[baidu] OkHttp errno=${root.optInt("errno", -1)} $path → 切 WebView 通道")
+            val errno = root.optInt("errno", 0)
+            // v0.14：逐请求结果日志（此前只有失败才打，成功路径全盲区）
+            appLog.info("net", "[baidu] GET $path → errno=$errno")
+            if (errno == 0) return root
+            appLog.warn("drive", "[baidu] OkHttp errno=$errno $path → 切 WebView 通道")
         } catch (e: Exception) {
             appLog.warn("drive", "[baidu] OkHttp 异常 $path → 切 WebView 通道：${e.message?.take(60)}")
         }
-        return JSONObject(webApi.getJson(buildUrl(path, query)))
+        val viaWebView = JSONObject(webApi.getJson(buildUrl(path, query)))
+        // v0.14：WebView 通道结果同样落日志
+        appLog.info(
+            "net",
+            "[baidu] GET $path（WebView 通道）→ errno=${viaWebView.optInt("errno", -1)}",
+        )
+        return viaWebView
     }
 
     /** 会话参数提取（bdstoken/uk/sk——Cookie 有效时返回）。 */
