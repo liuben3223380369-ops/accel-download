@@ -51,6 +51,15 @@ class LanzouDriveRepository @Inject constructor(
     @Volatile
     private var sessionCookie: String = ""
 
+    /** acw_sc__v2 挑战答案（解出后本进程内复用；OpenList 同款思路）。 */
+    @Volatile
+    private var acwCookie: String = ""
+
+    /** Cookie 合并 acw 答案（有挑战期间必带）。 */
+    private fun cookieWithAcw(): String =
+        if (acwCookie.isBlank()) cookie()
+        else CookieKit.mergeCookie(cookie(), "acw_sc__v2=$acwCookie")
+
     /**
      * v0.3：账号账簿快照优先，WebView 罐补缺。
      *
@@ -86,17 +95,19 @@ class LanzouDriveRepository @Inject constructor(
             cachedUid = null
             cachedVei = null
             sessionCookie = currentCookie
-            val page = client.newCall(
-                Request.Builder()
-                    .url("https://pc.woozooo.com/mydisk.php?item=files&action=index")
-                    .header("User-Agent", UA)
-                    .header("Cookie", currentCookie)
-                    .build()
-            ).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("蓝奏云会话页 HTTP ${resp.code}——登录可能已过期")
+            val page = run {
+                val url = "https://pc.woozooo.com/mydisk.php?item=files&action=index"
+                val hdrs = mapOf("User-Agent" to UA)
+                val first = get(url, hdrs, currentCookie)
+                // v0.11：会话页同样可能先返回 acw 挑战页
+                val arg1 = AcwScV2.arg1Of(first)
+                if (arg1 == null) {
+                    first
+                } else {
+                    acwCookie = AcwScV2.solve(arg1)
+                    appLog.info("drive", "[lanzou] 会话页 acw_sc__v2 挑战——已解算重试")
+                    get(url, hdrs, cookieWithAcw())
                 }
-                resp.body?.string() ?: ""
             }
             val uid = Regex("uid=([^'\"&;]+)").find(page)?.groupValues?.get(1)
                 ?: throw IllegalStateException("蓝奏云会话提取失败（uid 未找到——Cookie 可能过期）")
@@ -109,7 +120,7 @@ class LanzouDriveRepository @Inject constructor(
         }
 
     private fun douploadBlocking(uid: String, vei: String, form: Map<String, String>): JSONArray {
-        val c = cookie()
+        val c = cookieWithAcw()
         val builder = FormBody.Builder()
         form.forEach { (k, v) -> builder.add(k, v) }
         val req = Request.Builder()
@@ -220,7 +231,7 @@ class LanzouDriveRepository @Inject constructor(
             "Referer" to "https://pan.lanzoui.com/",
         )
         val shareUrl = "https://pan.lanzoui.com/$shareId${if (pwd.isBlank()) "" else "?pwd=$pwd"}"
-        val page = get(shareUrl, headers)
+        val page = getWithAcw(shareUrl, headers)
         val iframeMatch = Regex("<iframe[^>]+src=.([^\\s\"]*fn\\?[^\\s\"]*).")
             .find(page) ?: Regex("<iframe[^>]+src=.([^\\s\"]*fn[^\\s\"]*).").find(page)
         ?: throw IllegalStateException("蓝奏云分享页解析失败（下载入口未找到）")
@@ -229,7 +240,7 @@ class LanzouDriveRepository @Inject constructor(
         } else {
             "https://pan.lanzoui.com" + iframeMatch.groupValues[1]
         }
-        val dlPage = get(iframeUrl, headers)
+        val dlPage = getWithAcw(iframeUrl, headers)
         val sign = (Regex("'sign'\\s*:\\s*'([^']+)'").find(dlPage)?.groupValues?.get(1)
             ?: Regex("data-sign=.([A-Za-z0-9]+).").find(dlPage)?.groupValues?.get(1))
         val sign2 = sign ?: throw IllegalStateException("蓝奏云签名提取失败")
@@ -247,7 +258,7 @@ class LanzouDriveRepository @Inject constructor(
                 .header("User-Agent", UA)
                 .header("Referer", iframeUrl)
                 .header("X-Requested-With", "XMLHttpRequest")
-                .apply { if (c.isNotBlank()) header("Cookie", c) }
+                .apply { if (c.isNotBlank()) header("Cookie", cookieWithAcw()) }
                 .build()
         ).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("蓝奏云接口 HTTP ${resp.code}")
@@ -265,10 +276,22 @@ class LanzouDriveRepository @Inject constructor(
         return "${dom.trimEnd('/')}/file/${path.trimStart('/')}"
     }
 
-    private fun get(url: String, headers: Map<String, String>): String {
+    /**
+     * GET + acw_sc__v2 挑战自动重试（v0.11——OpenList CalcAcwScV2）。
+     * 响应含 `arg1='…'` 时算出答案写 Cookie 重访一次。
+     */
+    private fun getWithAcw(url: String, headers: Map<String, String>): String {
+        val first = get(url, headers, cookieWithAcw())
+        val arg1 = AcwScV2.arg1Of(first) ?: return first
+        acwCookie = AcwScV2.solve(arg1)
+        appLog.info("drive", "[lanzou] acw_sc__v2 挑战——已解算重试")
+        return get(url, headers, cookieWithAcw())
+    }
+
+    private fun get(url: String, headers: Map<String, String>, ck: String): String {
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) -> builder.header(k, v) }
-        cookie().takeIf { it.isNotBlank() }?.let { builder.header("Cookie", it) }
+        ck.takeIf { it.isNotBlank() }?.let { builder.header("Cookie", it) }
         return client.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("蓝奏云页面 HTTP ${resp.code}")
             resp.body?.string() ?: throw IllegalStateException("蓝奏云页面空响应")
@@ -286,7 +309,9 @@ class LanzouDriveRepository @Inject constructor(
         }
     }
 
-    private companion object {
+    // v0.11：UA 公开——下载引擎直链请求必须复用同一 UA（OpenList
+    // lanzou Link 规格只带 User-Agent 一项）
+    companion object {
         const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"

@@ -101,10 +101,24 @@ class LanzouShareResolver @Inject constructor() : ShareRepository {
             listOf(ShareFile(name = name, size = 0L, url = direct))
         }
 
+    /**
+     * GET + acw_sc__v2 挑战自动重试（v0.11，同 LanzouDriveRepository）。
+     * 免登录分享解析同样会遇到挑战页——不处理就表现为「解析失败」。
+     */
     private fun get(url: String, headers: Map<String, String>): String {
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) -> builder.header(k, v) }
-        return client.newCall(builder.build()).execute().use { resp ->
+        if (acwCookie.isNotBlank()) builder.header("Cookie", "acw_sc__v2=$acwCookie")
+        val first = client.newCall(builder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("页面请求失败(${resp.code})")
+            resp.body?.string() ?: throw IllegalStateException("页面响应空")
+        }
+        val arg1 = AcwScV2.arg1Of(first) ?: return first
+        acwCookie = AcwScV2.solve(arg1)
+        val retry = Request.Builder().url(url)
+        headers.forEach { (k, v) -> retry.header(k, v) }
+        retry.header("Cookie", "acw_sc__v2=$acwCookie")
+        return client.newCall(retry.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("页面请求失败(${resp.code})")
             resp.body?.string() ?: throw IllegalStateException("页面响应空")
         }
@@ -115,4 +129,7 @@ class LanzouShareResolver @Inject constructor() : ShareRepository {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
+
+    /** acw 挑战答案（resolver 实例级缓存）。 */
+    private var acwCookie: String = ""
 }

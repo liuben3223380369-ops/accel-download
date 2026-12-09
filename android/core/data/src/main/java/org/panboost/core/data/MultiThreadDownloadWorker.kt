@@ -147,9 +147,17 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         val pan = panFor(inputData.getString(KEY_PAN), url)
         // v7.5.0：fid 用于直链过期后回原网盘重解析（无 fid 则只能退避重试）
         val fid = inputData.getString(KEY_FID).orEmpty()
-        // Referer：catalog 登录页即各网盘主页域（夸克 pan.quark.cn/
-        // UC drive.uc.cn/123 www.123pan.com——通用规则成立）
-        val referer = pan?.loginUrl ?: inputData.getString(KEY_REFERER) ?: ""
+        // v0.11：Referer/UA 与直链解析阶段必须自洽（OpenList 各驱动
+        // Link 头规格实证）：
+        // - 夸克/UC：UA=官方客户端 UA，Referer=网盘主页
+        // - 蓝奏：OpenList Link 只带解析时同一 UA、不带 Referer
+        // - 其余：Referer 用 homeUrl（网盘主页域）——loginUrl 作
+        //   Referer 是矛盾特征（百度 loginUrl 是 passport 登录页）
+        val referer = when (pan?.key) {
+            "lanzou" -> ""
+            null -> inputData.getString(KEY_REFERER) ?: ""
+            else -> pan.homeUrl
+        }
         // Cookie：该网盘全部域 + 登录页 host 的 WebView 实时罐合并
         // v7.6.0：不再是一次性快照——见 LiveCookieProvider 文档
         val cookieOf: () -> String = { cookieProvider.cookieFor(pan) }
@@ -159,9 +167,13 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         // v7.6.0：从桌面 Chrome UA 改移动端——UA 必须与 TLS 指纹自洽，
         // 旧组合（桌面 UA + sec-ch-ua-platform:"Windows" + OkHttp 的
         // BoringSSL 指纹 + 移动网络出口）本身就是一个矛盾特征
-        val dlUa = if (pan != null && pan.domains.any {
-                it == "quark.cn" || it == "uc.cn"
-            }) QuarkApi.CLIENT_UA else MOBILE_UA
+        val dlUa = when (pan?.key) {
+            "quark" -> QuarkApi.CLIENT_UA
+            "uc" -> org.panboost.core.network.UcApi.CLIENT_UA
+            // 蓝奏：直链请求复用解析页同一 UA（OpenList Link 规格）
+            "lanzou" -> org.panboost.core.network.LanzouDriveRepository.UA
+            else -> MOBILE_UA
+        }
         appLog.info(
             "download",
             "上下文：${pan?.key ?: "直链（无网盘）"} cookie=${dlCookie.length}字" +
@@ -864,7 +876,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             val cookieNow = cookieOf()
             val request = Request.Builder()
                 .url(url)
-                .header("Referer", referer)
+                .apply { if (referer.isNotBlank()) header("Referer", referer) }
                 .header("User-Agent", dlUa)
                 .header("Range", "bytes=$from-${endExclusive - 1}")
                 .apply { if (cookieNow.isNotBlank()) header("Cookie", cookieNow) }
@@ -1178,7 +1190,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                     val start = (i.toLong() * 4 * 1024 * 1024) % total
                     val request = Request.Builder()
                         .url(url)
-                        .header("Referer", referer)
+                        .apply { if (referer.isNotBlank()) header("Referer", referer) }
                         .header("User-Agent", dlUa)
                         .header("Range", "bytes=$start-${start + 4 * 1024 * 1024 - 1}")
                         .apply { if (dlCookie.isNotBlank()) header("Cookie", dlCookie) }
@@ -1226,7 +1238,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             val request = Request.Builder()
                 .url(url)
                 .head()
-                .header("Referer", referer)
+                .apply { if (referer.isNotBlank()) header("Referer", referer) }
                 .header("User-Agent", dlUa)
                 .apply { if (dlCookie.isNotBlank()) header("Cookie", dlCookie) }
                 .build()
@@ -1245,7 +1257,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         try {
             val request = Request.Builder()
                 .url(url)
-                .header("Referer", referer)
+                .apply { if (referer.isNotBlank()) header("Referer", referer) }
                 .header("User-Agent", dlUa)
                 .header("Range", "bytes=0-0")
                 .apply { if (dlCookie.isNotBlank()) header("Cookie", dlCookie) }
@@ -1320,7 +1332,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             val cookieNow = cookieOf()
             val request = Request.Builder()
                 .url(url)
-                .header("Referer", referer)
+                .apply { if (referer.isNotBlank()) header("Referer", referer) }
                 .header("User-Agent", dlUa)
                 .apply { if (cookieNow.isNotBlank()) header("Cookie", cookieNow) }
                 .build()

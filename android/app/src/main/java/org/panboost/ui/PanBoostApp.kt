@@ -36,7 +36,7 @@ import org.panboost.feature.share.ShareScreen
  * 根导航（v5.0.0：五 Tab 对齐 v3.2.8 五屏——分享/网盘/下载/
  * 历史/账号；日志为账号屏入口路由）。
  *
- * v3.2.8 屏幕映射：首页宫格=账号 Tab（18 网盘卡片）+ 分享 Tab
+ * v3.2.8 屏幕映射：首页宫格=账号 Tab（8 网盘卡片）+ 分享 Tab
  * （分享链接解析）合并拆分；下载/历史/日志一一对应。
  */
 @Composable

@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.panboost.core.domain.AccountRepository
-import org.panboost.core.domain.PanCatalog
 import org.panboost.core.network.BaiduDriveRepository
 import org.panboost.core.network.CookieKit
 import javax.inject.Inject
@@ -40,10 +39,6 @@ class AccountsViewModel @Inject constructor(
     private val _verifyResults = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val _verifyDetails = MutableStateFlow<Map<String, String>>(emptyMap())
     private val probedCookie = mutableMapOf<String, String>()
-
-    // v0.10：已接入浏览的网盘集合——其余徽标显示「未接入浏览」
-    private val implemented = PanCatalog.all.map { it.key }
-        .filter { repoProvider.forPan(it) != null }.toSet()
 
     init {
         viewModelScope.launch {
@@ -93,7 +88,6 @@ class AccountsViewModel @Inject constructor(
                 snackbar = snackbar,
                 verifyResults = verifyResults,
                 verifyDetails = verifyDetails,
-                implementedPans = implemented,
             )
         }.stateIn(
             scope = viewModelScope,

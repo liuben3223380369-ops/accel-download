@@ -12,7 +12,7 @@ import org.panboost.core.network.CookieKit
 import javax.inject.Inject
 
 /**
- * 通用网盘登录 ViewModel（v4.3.0：v3.2.8 18 网盘登录的等价回补）。
+ * 通用网盘登录 ViewModel（v4.3.0：v3.2.8 8 网盘登录（v0.11 只留全链路实现））。
  *
  * panKey 经路由参数注入（SavedStateHandle）；登录页 URL/Cookie
  * 采集域/特征键全部由 PanCatalog 数据驱动——新增网盘零代码。

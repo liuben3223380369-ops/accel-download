@@ -1,7 +1,10 @@
 package org.panboost.core.domain
 
 /**
- * 网盘清单（v4.3.0：v3.2.8 pans.py 原样迁移——18 家）。
+ * 网盘清单（v0.11：砍掉 10 家未接入浏览的占位网盘——只留
+ * 已实现「登录 → 浏览 → 下载」全链路的 8 家。免登录分享解析
+ * （GDrive/Dropbox/OneDrive/Box/Yandex 公开直链）不依赖本目录，
+ * CompositeShareRepository 独立路由，能力不受影响）。
  *
  * 数据驱动的静态目录：账号页宫格 / 通用登录屏 / 登录态判定
  * 全部从这里取数，新增网盘只改本文件。
@@ -59,25 +62,11 @@ object PanCatalog {
             listOf("token"),
         ),
         PanInfo(
-            "weiyun", "腾讯微云",
-            "https://www.weiyun.com/", "https://www.weiyun.com/disk",
-            listOf("weiyun.com"),
-            emptyList(),
-            listOf("weiyun.com/disk/", "share.weiyun.com/"),
-        ),
-        PanInfo(
             "tianyi", "天翼云盘",
             "https://cloud.189.cn/web/", "https://cloud.189.cn/web/",
             listOf("189.cn", "api.cloud.189.cn"),
             listOf("COOKIE_LOGIN_USER"),
             listOf("cloud.189.cn/t/", "189.cn/t/"),
-        ),
-        PanInfo(
-            "yidong", "移动云盘",
-            "https://yun.139.com/", "https://yun.139.com/w/",
-            listOf("139.com", "10086.cn"),
-            emptyList(),
-            listOf("caiyun.139.com/m/", "yun.139.com/"),
         ),
         PanInfo(
             "xunlei", "迅雷云盘",
@@ -117,62 +106,6 @@ object PanCatalog {
                 "lanzoux.com/", "lanzouy.com/", "lanzouz.com/",
                 "lanzn.com/", "woozooo.com/",
             ),
-        ),
-        PanInfo(
-            "jianguo", "坚果云",
-            "https://www.jianguoyun.com/", "https://www.jianguoyun.com/#home",
-            listOf("jianguoyun.com"),
-            emptyList(),
-            listOf("jianguoyun.com/p/"),
-        ),
-        PanInfo(
-            "gdrive", "Google Drive",
-            "https://accounts.google.com/", "https://drive.google.com/drive/my-drive",
-            listOf("google.com", "googleusercontent.com"),
-            listOf("SAPISID"),
-            listOf("drive.google.com/file/d/", "drive.google.com/uc?id=", "drive.google.com/open?id="),
-        ),
-        PanInfo(
-            "dropbox", "Dropbox",
-            "https://www.dropbox.com/", "https://www.dropbox.com/home",
-            listOf("dropbox.com", "dropboxusercontent.com"),
-            listOf("lid"),
-            listOf("dropbox.com/s/", "dropbox.com/scl/fi/"),
-        ),
-        PanInfo(
-            "onedrive", "OneDrive",
-            "https://login.live.com/", "https://onedrive.live.com/",
-            listOf("live.com", "1drv.com", "sharepoint.com"),
-            listOf("ESTSAUTH"),
-            listOf("1drv.ms/", "onedrive.live.com/"),
-        ),
-        PanInfo(
-            "mega", "MEGA",
-            "https://mega.nz/", "https://mega.nz/fm",
-            listOf("mega.nz"),
-            emptyList(),
-            listOf("mega.nz/file/", "mega.nz/#!"),
-        ),
-        PanInfo(
-            "pcloud", "pCloud",
-            "https://www.pcloud.com/", "https://my.pcloud.com/",
-            listOf("pcloud.com"),
-            emptyList(),
-            listOf("pcloud.com/"),
-        ),
-        PanInfo(
-            "box", "Box",
-            "https://www.box.com/", "https://app.box.com/folder/0",
-            listOf("box.com", "boxcloud.com"),
-            emptyList(),
-            listOf("box.com/s/", "app.box.com/s/"),
-        ),
-        PanInfo(
-            "yandex", "Yandex Disk",
-            "https://disk.yandex.com/", "https://disk.yandex.com/",
-            listOf("yandex.com", "yandex.ru"),
-            emptyList(),
-            listOf("disk.yandex.com/d/", "yadi.sk/d/"),
         ),
     )
 

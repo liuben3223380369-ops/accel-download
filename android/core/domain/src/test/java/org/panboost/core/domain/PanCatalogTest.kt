@@ -10,8 +10,13 @@ import org.junit.Test
 class PanCatalogTest {
 
     @Test
-    fun catalog_has18Pans() {
-        assertEquals(18, PanCatalog.all.size)
+    fun catalog_has8ImplementedPans() {
+        // v0.11：砍掉 10 家未接入浏览的占位网盘——只留 8 家全链路实现
+        assertEquals(8, PanCatalog.all.size)
+        assertEquals(
+            setOf("quark", "uc", "baidu", "alipan", "tianyi", "xunlei", "pan123", "lanzou"),
+            PanCatalog.all.map { it.key }.toSet(),
+        )
     }
 
     @Test
