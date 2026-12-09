@@ -23,7 +23,9 @@ import javax.inject.Singleton
  * 单文件分享（蓝奏页面结构）——返回单元素列表。
  */
 @Singleton
-class LanzouShareResolver @Inject constructor() : ShareRepository {
+class LanzouShareResolver @Inject constructor(
+    private val acwSession: AcwSession,
+) : ShareRepository {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -102,23 +104,37 @@ class LanzouShareResolver @Inject constructor() : ShareRepository {
         }
 
     /**
-     * GET + acw_sc__v2 挑战自动重试（v0.11，同 LanzouDriveRepository）。
-     * 免登录分享解析同样会遇到挑战页——不处理就表现为「解析失败」。
+     * GET + acw_sc__v2 挑战多轮循环（v0.12）。
+     *
+     * - 答案存进程级 AcwSession——与主页仓库共享，任一处解算
+     *   成功全进程复用（v0.11 两类各自缓存，同一答案重复解算）
+     * - 循环至多 [MAX_ACW_ROUNDS] 轮：服务器「挑战后仍挑战」时
+     *   逐轮重解，超限作废缓存（v0.11 单轮，连续挑战直接失败）
      */
     private fun get(url: String, headers: Map<String, String>): String {
+        var round = 0
+        while (true) {
+            val body = doGet(url, headers)
+            val arg1 = AcwScV2.arg1Of(body) ?: return body
+            round++
+            if (round > MAX_ACW_ROUNDS) {
+                acwSession.invalidate()
+                throw IllegalStateException(
+                    "蓝奏云反爬挑战连续 $MAX_ACW_ROUNDS 轮未通过——请稍后再试",
+                )
+            }
+            acwSession.update(arg1)
+        }
+    }
+
+    /** 单轮 GET（带上当前 acw 答案）。 */
+    private fun doGet(url: String, headers: Map<String, String>): String {
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) -> builder.header(k, v) }
-        if (acwCookie.isNotBlank()) builder.header("Cookie", "acw_sc__v2=$acwCookie")
-        val first = client.newCall(builder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("页面请求失败(${resp.code})")
-            resp.body?.string() ?: throw IllegalStateException("页面响应空")
+        if (acwSession.has()) {
+            builder.header("Cookie", "acw_sc__v2=${acwSession.current()}")
         }
-        val arg1 = AcwScV2.arg1Of(first) ?: return first
-        acwCookie = AcwScV2.solve(arg1)
-        val retry = Request.Builder().url(url)
-        headers.forEach { (k, v) -> retry.header(k, v) }
-        retry.header("Cookie", "acw_sc__v2=$acwCookie")
-        return client.newCall(retry.build()).execute().use { resp ->
+        return client.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("页面请求失败(${resp.code})")
             resp.body?.string() ?: throw IllegalStateException("页面响应空")
         }
@@ -128,8 +144,8 @@ class LanzouShareResolver @Inject constructor() : ShareRepository {
         const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
 
-    /** acw 挑战答案（resolver 实例级缓存）。 */
-    private var acwCookie: String = ""
+        /** v0.12：acw 挑战最大循环轮次（与 LanzouDriveRepository 同值）。 */
+        const val MAX_ACW_ROUNDS = 3
+    }
 }

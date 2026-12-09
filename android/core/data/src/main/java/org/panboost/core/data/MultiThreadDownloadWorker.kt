@@ -58,6 +58,11 @@ import java.util.concurrent.atomic.AtomicLong
  *   挑战页——宁可不写，也绝不把 HTML 挑战页或错位区间写进文件
  * - **直链过期自动刷新**（v7.5.0）：403/410 时回原网盘重新解析直链
  *   并原地续传（夸克直链带 e= 过期参数，大文件必踩）
+ * - **百度官方链 UA**（v0.13）：下载块 UA="pan.baidu.com" 无 Referer
+ *   （OpenList linkOfficial 规格——dlink 按此 UA 放行正常速度通道，
+ *   浏览器 UA 被按"网页预览"降速）
+ * - **421 判直链过期**（v0.13）：夸克系 CDN 对 __puus 已轮换的
+ *   旧直链返回 421，自动刷新直链原地续传
  * - **全局错误预算 + 僵尸连接看门狗**（v7.5.0）：连续失败进入全局
  *   冷却；45s 无字节进展判定连接已死，击杀后块内续接
  * - 前台服务 dataSync（Android 14+ 长时下载规范）
@@ -151,10 +156,14 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         // Link 头规格实证）：
         // - 夸克/UC：UA=官方客户端 UA，Referer=网盘主页
         // - 蓝奏：OpenList Link 只带解析时同一 UA、不带 Referer
+        // - 百度：v0.13 对齐 OpenList baidu_netdisk linkOfficial 规格
+        //   ——UA="pan.baidu.com" 且无 Referer。这是百度的**官方客户端
+        //   语义**：dlink 只认这个 UA 走正常速度通道；浏览器 UA + 浏览器
+        //   Referer 会被按"网页预览"降速（单流几十 KB/s 的根因）。
         // - 其余：Referer 用 homeUrl（网盘主页域）——loginUrl 作
         //   Referer 是矛盾特征（百度 loginUrl 是 passport 登录页）
         val referer = when (pan?.key) {
-            "lanzou" -> ""
+            "lanzou", "baidu" -> ""
             null -> inputData.getString(KEY_REFERER) ?: ""
             else -> pan.homeUrl
         }
@@ -172,6 +181,9 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             "uc" -> org.panboost.core.network.UcApi.CLIENT_UA
             // 蓝奏：直链请求复用解析页同一 UA（OpenList Link 规格）
             "lanzou" -> org.panboost.core.network.LanzouDriveRepository.UA
+            // 百度：v0.13 官方客户端 UA（OpenList linkOfficial 规格）
+            // ——dlink 按此 UA 放行正常速度，浏览器 UA 被降速
+            "baidu" -> BAIDU_DL_UA
             else -> MOBILE_UA
         }
         appLog.info(
@@ -2007,6 +2019,17 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         const val MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
+        /**
+         * 百度下载专用 UA（v0.13——OpenList baidu_netdisk linkOfficial
+         * 规格：`User-Agent: pan.baidu.com`）。
+         *
+         * 百度 dlink 的速度分级按 UA 走：`pan.baidu.com` 是官方
+         * 客户端语义，走正常速度通道；浏览器 UA 会被当作"网页
+         * 预览"降速。不带浏览器 Referer/Sec-Fetch 系头——官方
+         * 客户端本就不发，带上反而是矛盾特征。
+         */
+        const val BAIDU_DL_UA = "pan.baidu.com"
         private const val CHANNEL_ID = "panboost_download"
         private const val NOTIF_ID = 1001
         private const val DONE_NOTIF_BASE = 2000

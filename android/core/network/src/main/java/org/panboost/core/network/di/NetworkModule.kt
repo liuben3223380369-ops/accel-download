@@ -204,15 +204,31 @@ object NetworkModule {
         }
     }
 
+    // v0.12：风控事件 → AppLog `risk` 标签桥接（拦截器不直接依赖 AppLog，
+    // 保持 JVM 单测可构造）
+    @Provides
+    @Singleton
+    fun provideRiskLog(appLog: AppLog): org.panboost.core.network.RiskLog =
+        object : org.panboost.core.network.RiskLog {
+            override fun info(msg: String) = appLog.info("risk", msg)
+            override fun warn(msg: String) = appLog.warn("risk", msg)
+            override fun error(msg: String) = appLog.error("risk", msg)
+        }
+
     @Provides
     @Singleton
     fun provideOkHttpClient(
         accounts: AccountRepository,
         appLog: AppLog,
+        riskLog: org.panboost.core.network.RiskLog,
     ): OkHttpClient =
         OkHttpClient.Builder()
             .addInterceptor(PanCookieInterceptor(accounts, appLog))
             .addInterceptor(org.panboost.core.network.PersonaInterceptor())
+            // v0.12：API 节流（外层定节奏）→ 429 退避（内层重试，
+            // 重发的请求同样经过节流——退避风暴被双重抑制）
+            .addInterceptor(org.panboost.core.network.ApiThrottleInterceptor(riskLog))
+            .addInterceptor(org.panboost.core.network.RiskBackoffInterceptor(riskLog))
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .dispatcher(

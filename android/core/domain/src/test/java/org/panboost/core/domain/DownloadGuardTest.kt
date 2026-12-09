@@ -114,6 +114,16 @@ class DownloadGuardTest {
     }
 
     @Test
+    fun `421夸克系签名失效也判为直链过期`() {
+        // v0.13：夸克 CDN 对 __puus 已轮换的旧直链返回 421——
+        // 语义同「签名失效」，刷新直链可救，不能误判 CLIENT_ERROR
+        assertEquals(
+            Verdict.EXPIRED,
+            DownloadGuard.judge(obs(code = 421, contentType = "text/plain")),
+        )
+    }
+
+    @Test
     fun `国内 WAF 的中文拦截页也能识别`() {
         val v = DownloadGuard.judge(
             obs(

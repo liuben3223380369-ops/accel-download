@@ -33,6 +33,7 @@ import javax.inject.Singleton
 class LanzouDriveRepository @Inject constructor(
     private val accounts: AccountRepository,
     private val appLog: org.panboost.core.logging.AppLog,
+    private val acwSession: AcwSession,
 ) : DriveRepository {
 
     private val client = OkHttpClient.Builder()
@@ -51,14 +52,10 @@ class LanzouDriveRepository @Inject constructor(
     @Volatile
     private var sessionCookie: String = ""
 
-    /** acw_sc__v2 挑战答案（解出后本进程内复用；OpenList 同款思路）。 */
-    @Volatile
-    private var acwCookie: String = ""
-
-    /** Cookie 合并 acw 答案（有挑战期间必带）。 */
+    /** Cookie 合并 acw 答案（有挑战期间必带；v0.12 答案存进程级 AcwSession）。 */
     private fun cookieWithAcw(): String =
-        if (acwCookie.isBlank()) cookie()
-        else CookieKit.mergeCookie(cookie(), "acw_sc__v2=$acwCookie")
+        if (!acwSession.has()) cookie()
+        else CookieKit.mergeCookie(cookie(), "acw_sc__v2=${acwSession.current()}")
 
     /**
      * v0.3：账号账簿快照优先，WebView 罐补缺。
@@ -95,20 +92,11 @@ class LanzouDriveRepository @Inject constructor(
             cachedUid = null
             cachedVei = null
             sessionCookie = currentCookie
-            val page = run {
-                val url = "https://pc.woozooo.com/mydisk.php?item=files&action=index"
-                val hdrs = mapOf("User-Agent" to UA)
-                val first = get(url, hdrs, currentCookie)
-                // v0.11：会话页同样可能先返回 acw 挑战页
-                val arg1 = AcwScV2.arg1Of(first)
-                if (arg1 == null) {
-                    first
-                } else {
-                    acwCookie = AcwScV2.solve(arg1)
-                    appLog.info("drive", "[lanzou] 会话页 acw_sc__v2 挑战——已解算重试")
-                    get(url, hdrs, cookieWithAcw())
-                }
-            }
+            // v0.12：会话页走统一 acw 多轮挑战通道（v0.11 为单轮内联）
+            val page = getWithAcw(
+                "https://pc.woozooo.com/mydisk.php?item=files&action=index",
+                mapOf("User-Agent" to UA),
+            )
             val uid = Regex("uid=([^'\"&;]+)").find(page)?.groupValues?.get(1)
                 ?: throw IllegalStateException("蓝奏云会话提取失败（uid 未找到——Cookie 可能过期）")
             val vei = Regex("\"?vei\"?\\s*[:=]\\s*['\"]?([A-Za-z0-9_-]+)")
@@ -277,15 +265,27 @@ class LanzouDriveRepository @Inject constructor(
     }
 
     /**
-     * GET + acw_sc__v2 挑战自动重试（v0.11——OpenList CalcAcwScV2）。
-     * 响应含 `arg1='…'` 时算出答案写 Cookie 重访一次。
+     * GET + acw_sc__v2 挑战多轮循环（v0.12——答案存进程级 AcwSession）。
+     *
+     * v0.11 只重试一轮：服务器连续发挑战页（「挑战后仍挑战」）
+     * 时直接失败。现循环至多 [MAX_ACW_ROUNDS] 轮，每轮用最新
+     * arg1 重解答案；连续超限则作废缓存答案并报错（服务器可能
+     * 已轮换密钥）。
      */
     private fun getWithAcw(url: String, headers: Map<String, String>): String {
-        val first = get(url, headers, cookieWithAcw())
-        val arg1 = AcwScV2.arg1Of(first) ?: return first
-        acwCookie = AcwScV2.solve(arg1)
-        appLog.info("drive", "[lanzou] acw_sc__v2 挑战——已解算重试")
-        return get(url, headers, cookieWithAcw())
+        var round = 0
+        while (true) {
+            val body = get(url, headers, cookieWithAcw())
+            val arg1 = AcwScV2.arg1Of(body) ?: return body
+            round++
+            if (round > MAX_ACW_ROUNDS) {
+                acwSession.invalidate()
+                throw IllegalStateException(
+                    "蓝奏云反爬挑战连续 $MAX_ACW_ROUNDS 轮未通过——请稍后再试",
+                )
+            }
+            acwSession.update(arg1)
+        }
     }
 
     private fun get(url: String, headers: Map<String, String>, ck: String): String {
@@ -315,5 +315,8 @@ class LanzouDriveRepository @Inject constructor(
         const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+        /** v0.12：acw 挑战最大循环轮次。 */
+        const val MAX_ACW_ROUNDS = 3
     }
 }

@@ -42,7 +42,7 @@ object DownloadGuard {
         /** 挑战页/WAF 拦截页（HTML/JSON 冒充数据）。 */
         CHALLENGE,
 
-        /** 401/403/410：直链过期或签名失效——应刷新直链后重试。 */
+        /** 401/403/410/421：直链过期或签名失效——应刷新直链后重试。 */
         EXPIRED,
 
         /** 429/503：限流——退避。 */
@@ -168,7 +168,11 @@ object DownloadGuard {
 
             o.code == 200 -> Verdict.RANGE_IGNORED
 
-            o.code == 401 || o.code == 403 || o.code == 410 -> Verdict.EXPIRED
+            // v0.13：421 Misdirected Request——夸克系 CDN 对 __puus
+            // 已轮换的旧直链的真实返回码，语义同「签名失效」，刷新
+            // 直链即可（归入 EXPIRED 而非 CLIENT_ERROR：换链能救）
+            o.code == 401 || o.code == 403 || o.code == 410 || o.code == 421 ->
+                Verdict.EXPIRED
 
             o.code == 429 -> Verdict.RATE_LIMITED
 
