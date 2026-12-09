@@ -48,6 +48,47 @@ class AppLog @Inject constructor(
     /** 环形缓冲快照（日志屏消费；旧→新顺序）。 */
     fun snapshot(): List<Entry> = synchronized(ring) { ring.toList() }
 
+    /**
+     * v0.6：全量导出（日志屏「导出」按钮 → 系统分享面板）。
+     *
+     * Android 11+ 受限存储下用户无法用文件管理器进入
+     * Android/data/ 取日志——导出走 ACTION_SEND 纯文本，
+     * 不需要 FileProvider / 存储权限。
+     *
+     * 来源：按天落盘文件（完整）→ 为空时退回内存环（500 条）。
+     * 尾部截断 1MB：排查问题只关心最近的行为。
+     */
+    fun exportText(): String {
+        val sb = StringBuilder("盘加速日志导出 ${timeFmt.format(Date())} ${dayFmt.format(Date())}\n")
+        try {
+            val d = dir
+            if (d != null) {
+                d.listFiles { f -> f.name.startsWith("app-") }
+                    ?.sortedBy { it.name }
+                    ?.forEach { f ->
+                        sb.append("==== ").append(f.name).append(" ====\n").append(f.readText())
+                    }
+            }
+        } catch (_: Exception) {
+        }
+        if (sb.length <= HEADER_LEN) {
+            // 无落盘文件（仅内存模式）——退回环形缓冲
+            sb.append("==== 内存环（最近 $RING_MAX 条） ====\n")
+            synchronized(ring) {
+                for (e in ring) {
+                    sb.append(timeFmt.format(Date(e.time))).append(' ')
+                        .append(e.level).append(" [").append(e.tag).append("] ")
+                        .append(e.msg).append('\n')
+                }
+            }
+        }
+        return if (sb.length > EXPORT_MAX) {
+            "……（前段截断，只保留最近 1MB）\n" + sb.substring(sb.length - EXPORT_MAX)
+        } else {
+            sb.toString()
+        }
+    }
+
     private fun write(level: String, tag: String, msg: String) {
         val now = System.currentTimeMillis()
         val entry = Entry(now, level, tag, msg.take(300))
@@ -75,5 +116,7 @@ class AppLog @Inject constructor(
     private companion object {
         const val RING_MAX = 500
         const val KEEP_DAYS = 7
+        const val HEADER_LEN = 32
+        const val EXPORT_MAX = 1 shl 20
     }
 }

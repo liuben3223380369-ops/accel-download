@@ -148,6 +148,20 @@ class BaiduDriveRepository @Inject constructor(
         } + "）",
     )
 
+    /**
+     * v0.6：BDUSS/STOKEN 聚焦体检——完整指纹日志会被 UI 截断，
+     * 只盯两个关键凭证（短串不会被截断），一眼看出缺谁/值多长。
+     */
+    private fun authDiag(label: String, ck: String): String {
+        val ps = CookieKit.pairs(ck)
+        fun state(key: String): String {
+            val v = ps.firstOrNull { it.substringBefore("=").trim().equals(key, true) }
+                ?.substringAfter("=")?.trim().orEmpty()
+            return if (v.isEmpty()) "$key=缺失" else "$key=${v.length}c(${v.take(3)}…${v.takeLast(3)})"
+        }
+        return "$label:${state("BDUSS")} ${state("STOKEN")}"
+    }
+
     override suspend fun listFiles(pdirFid: String): List<DriveFile> =
         withContext(Dispatchers.IO) {
             if (cookie().isBlank()) {
@@ -161,10 +175,11 @@ class BaiduDriveRepository @Inject constructor(
             // 「仅快照」「仅 WebView 实时」重试（两源同键值冲突时
             // 合并值可能恰好废掉有效的一方）；谁活下来就固化谁。
             val snapshot = CookieKit.sanitize(accounts.getCookie("baidu"))
+            val live = liveCookie()
             val variants = listOf(
                 "合并" to cookie(),
                 "仅快照" to snapshot,
-                "仅实时" to liveCookie(),
+                "仅实时" to live,
             )
             var lastErr: BaiduListException? = null
             for ((label, ck) in variants) {
@@ -181,12 +196,21 @@ class BaiduDriveRepository @Inject constructor(
                     lastErr = e
                     appLog.warn(
                         "drive",
-                        "[baidu] list errno=-6（$label Cookie：${CookieKit.fingerprint(ck)}）" +
-                                "——show_msg=${e.showMsg}，降级重试",
+                        "[baidu] list errno=-6（$label 被拒，${authDiag(label, ck)}）——降级重试",
                     )
                 }
             }
-            throw lastErr ?: IllegalStateException("百度列表失败——详见日志")
+            // v0.6：梯子全灭——把聚焦体检附进错误消息（UI 直接可见）
+            val diag = "${authDiag("快照", snapshot)}；${authDiag("实时", live)}"
+            appLog.warn("drive", "[baidu] 凭证体检：$diag")
+            val advice = if (diag.contains("缺失")) {
+                "STOKEN/BDUSS 缺失——请到「账号」页重新登录百度（登录完成后停留几秒再返回）或粘贴包含 STOKEN 的完整 Cookie"
+            } else {
+                "BDUSS/STOKEN 都在但仍被拒——凭证已失效或被风控，请到「账号」页删除百度后重新登录"
+            }
+            throw lastErr?.let {
+                IllegalStateException("${it.message}——凭证体检：$diag。$advice")
+            } ?: IllegalStateException("百度列表失败——凭证体检：$diag。$advice")
         }
 
     private suspend fun listWithCookie(dir: String, ck: String): List<DriveFile> {

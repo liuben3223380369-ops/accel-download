@@ -114,6 +114,7 @@ internal fun AccountsScreenContent(
                 items(uiState.entries, key = { it.pan.key }) { entry ->
                     AccountCard(
                         entry = entry,
+                        verifyOk = uiState.verifyResults[entry.pan.key],
                         onClick = { onLoginPan(entry.pan.key) },
                         onRemove = { onIntent(AccountsIntent.Remove(entry.pan.key)) },
                         onPaste = { onIntent(AccountsIntent.OpenPasteDialog(entry.pan.key)) },
@@ -161,10 +162,11 @@ private fun AccountCard(
     onClick: () -> Unit,
     onRemove: () -> Unit,
     onPaste: () -> Unit,
+    verifyOk: Boolean? = null,
 ) {
     SoftCard(
         onClick = onClick,
-        containerColor = if (entry.verified) {
+        containerColor = if (entry.verified && verifyOk != false) {
             MaterialTheme.colorScheme.primaryContainer
         } else {
             MaterialTheme.colorScheme.surface
@@ -174,20 +176,24 @@ private fun AccountCard(
             IconBadge(
                 icon = Icons.Filled.Cloud,
                 size = 40,
-                tint = if (entry.verified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                container = if (entry.verified) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant,
+                tint = if (entry.verified && verifyOk != false) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                container = if (entry.verified && verifyOk != false) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant,
             )
             Column(modifier = Modifier.weight(1f).padding(start = 10.dp)) {
                 Text(entry.pan.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1)
             }
         }
         StatusBadge(
+            // v0.6：键齐全≠登录有效——实测结果直接反映到徽标
             text = when {
+                entry.verified && verifyOk == false -> "实测无效"
+                entry.verified && verifyOk == true -> "已登录·实测✓"
                 entry.verified -> "已登录"
                 entry.hasCookie -> "未验证"
                 else -> "未登录"
             },
             tone = when {
+                entry.verified && verifyOk == false -> BadgeTone.Error
                 entry.verified -> BadgeTone.Success
                 entry.hasCookie -> BadgeTone.Warning
                 else -> BadgeTone.Neutral

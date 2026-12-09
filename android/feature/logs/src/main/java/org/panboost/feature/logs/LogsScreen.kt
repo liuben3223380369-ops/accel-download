@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.Article
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,17 +46,41 @@ fun LogsScreen(
 ) {
     val entries by viewModel.entries.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
+    val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(entries.size) {
         if (entries.isNotEmpty()) listState.animateScrollToItem(entries.size - 1)
     }
     Scaffold(
-        topBar = { AppTopBar(title = "运行日志（${entries.size}）") },
+        topBar = {
+            AppTopBar(title = "运行日志（${entries.size}）") {
+                TextButton(
+                    onClick = {
+                        // v0.6：导出走系统分享面板——Android 11+ 受限存储
+                        // 下文件管理器进不去 Android/data/，分享是唯一通路
+                        val text = viewModel.exportLogs()
+                        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(
+                                android.content.Intent.EXTRA_SUBJECT,
+                                "盘加速运行日志",
+                            )
+                            putExtra(android.content.Intent.EXTRA_TEXT, text)
+                        }
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent.createChooser(send, "导出运行日志"),
+                            )
+                        }
+                    },
+                ) { Text("导出") }
+            }
+        },
         containerColor = MaterialTheme.colorScheme.background,
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
             SoftCard(modifier = Modifier.padding(horizontal = Metrics.screenPad, vertical = Metrics.gap)) {
                 Text(
-                    "完整日志位于 Android/data/org.panboost.app/files/logs/，按天轮转保留 7 天，可用文件管理器取回反馈。",
+                    "右上角「导出」可把完整日志（按天落盘，保留 7 天）分享到微信 / 邮件 / 文件管理器。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -25,6 +25,9 @@ class LogsViewModel @Inject constructor(
     private val _entries = MutableStateFlow<List<AppLog.Entry>>(emptyList())
     val entries: StateFlow<List<AppLog.Entry>> = _entries.asStateFlow()
 
+    /** v0.6：导出全量日志文本（日志屏「导出」按钮 → 分享面板）。 */
+    fun exportLogs(): String = appLog.exportText()
+
     init {
         viewModelScope.launch {
             while (isActive) {

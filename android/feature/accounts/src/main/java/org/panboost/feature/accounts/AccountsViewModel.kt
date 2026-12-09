@@ -28,20 +28,48 @@ import javax.inject.Inject
 class AccountsViewModel @Inject constructor(
     private val accounts: AccountRepository,
     private val baiduRepo: BaiduDriveRepository,
+    private val appLog: org.panboost.core.logging.AppLog,
 ) : ViewModel() {
 
     private val _dialog = MutableStateFlow(DialogState())
     private val _snackbar = MutableStateFlow<String?>(null)
 
+    // v0.6：实测结果（panKey → ok）。Cookie 内容变了才重测。
+    private val _verifyResults = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    private val probedCookie = mutableMapOf<String, String>()
+
+    init {
+        viewModelScope.launch {
+            accounts.observeAll().collect { entries ->
+                val entry = entries.firstOrNull { it.pan.key == "baidu" } ?: return@collect
+                val cookie = accounts.getCookie("baidu").orEmpty()
+                if (!entry.verified || cookie.isBlank()) {
+                    _verifyResults.value = _verifyResults.value - "baidu"
+                    probedCookie.remove("baidu")
+                } else if (probedCookie["baidu"] != cookie) {
+                    probedCookie["baidu"] = cookie
+                    val r = baiduRepo.verifyCookie(cookie)
+                    _verifyResults.value = _verifyResults.value + ("baidu" to r.ok)
+                    if (r.ok) {
+                        appLog.info("drive", "[baidu] 账号页实测：凭证有效 ✓")
+                    } else {
+                        appLog.warn("drive", "[baidu] 账号页实测：${r.detail}——${CookieKit.fingerprint(cookie)}")
+                    }
+                }
+            }
+        }
+    }
+
     val uiState: StateFlow<AccountsUiState> =
         kotlinx.coroutines.flow.combine(
-            accounts.observeAll(), _dialog, _snackbar,
-        ) { entries, dialog, snackbar ->
+            accounts.observeAll(), _dialog, _snackbar, _verifyResults,
+        ) { entries, dialog, snackbar, verifyResults ->
             AccountsUiState(
                 entries = entries,
                 pasteDialogFor = dialog.panKey,
                 pasteValue = dialog.value,
                 snackbar = snackbar,
+                verifyResults = verifyResults,
             )
         }.stateIn(
             scope = viewModelScope,
