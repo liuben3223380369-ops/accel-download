@@ -55,6 +55,7 @@ fun LoginScreen(
     LoginScreenContent(
         panName = viewModel.pan.name,
         loginUrl = viewModel.pan.loginUrl,
+        homeUrl = viewModel.pan.homeUrl,
         collectDomains = viewModel.pan.domains + loginHost(viewModel.pan.loginUrl),
         authKeys = viewModel.pan.authKeys,
         tokenPan = viewModel.pan.tokenKeys.isNotEmpty(),
@@ -76,6 +77,7 @@ private fun loginHost(loginUrl: String): String = try {
 internal fun LoginScreenContent(
     panName: String,
     loginUrl: String,
+    homeUrl: String = "",
     collectDomains: List<String>,
     authKeys: List<String>,
     tokenPan: Boolean = false,
@@ -130,6 +132,9 @@ internal fun LoginScreenContent(
                             settings.useWideViewPort = true
                             settings.loadWithOverviewMode = true
                             CookieManager.getInstance().setAcceptCookie(true)
+                            // v0.10：登录凭证齐了先跳网盘主页让会话 Cookie
+                            //（百度 STOKEN 等）落定，再采集入库
+                            var settled = false
                             webViewClient = object : WebViewClient() {
                                 override fun onPageFinished(view: WebView, url: String?) {
                                     super.onPageFinished(view, url)
@@ -140,11 +145,17 @@ internal fun LoginScreenContent(
                                         return@onPageFinished
                                     }
                                     val cookie = collectCookie(collectDomains)
-                                    if (authKeys.isNotEmpty() && cookie != null &&
+                                    val complete = authKeys.isNotEmpty() && cookie != null &&
                                         authKeys.all { cookie.contains("$it=", ignoreCase = true) }
+                                    if (!complete) return@onPageFinished
+                                    if (!settled && homeUrl.isNotBlank() &&
+                                        !view.url.orEmpty().startsWith(homeUrl.removeSuffix("/"))
                                     ) {
-                                        onCookie(cookie)
+                                        settled = true
+                                        view.loadUrl(homeUrl)
+                                        return@onPageFinished
                                     }
+                                    onCookie(cookie)
                                 }
                             }
                             webView = this

@@ -115,6 +115,7 @@ internal fun AccountsScreenContent(
                     AccountCard(
                         entry = entry,
                         verifyOk = uiState.verifyResults[entry.pan.key],
+                        implemented = entry.pan.key in uiState.implementedPans,
                         onClick = { onLoginPan(entry.pan.key) },
                         onRemove = { onIntent(AccountsIntent.Remove(entry.pan.key)) },
                         onPaste = { onIntent(AccountsIntent.OpenPasteDialog(entry.pan.key)) },
@@ -163,6 +164,7 @@ private fun AccountCard(
     onRemove: () -> Unit,
     onPaste: () -> Unit,
     verifyOk: Boolean? = null,
+    implemented: Boolean = true,
 ) {
     SoftCard(
         onClick = onClick,
@@ -185,7 +187,9 @@ private fun AccountCard(
         }
         StatusBadge(
             // v0.6：键齐全≠登录有效——实测结果直接反映到徽标
+            // v0.10：未实现浏览的网盘如实标注「未接入浏览」
             text = when {
+                !implemented -> "未接入浏览"
                 entry.verified && verifyOk == false -> "实测无效"
                 entry.verified && verifyOk == true -> "已登录·实测✓"
                 entry.verified -> "已登录"
@@ -193,6 +197,7 @@ private fun AccountCard(
                 else -> "未登录"
             },
             tone = when {
+                !implemented -> BadgeTone.Neutral
                 entry.verified && verifyOk == false -> BadgeTone.Error
                 entry.verified -> BadgeTone.Success
                 entry.hasCookie -> BadgeTone.Warning

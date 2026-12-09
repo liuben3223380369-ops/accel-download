@@ -16,6 +16,9 @@ data class AccountsUiState(
     val pasteValue: String = "",
     val snackbar: String? = null,
     val verifyResults: Map<String, Boolean> = emptyMap(),
+    // v0.10：实测失败原因（panKey → 仓库原话）；已接入浏览的网盘集合
+    val verifyDetails: Map<String, String> = emptyMap(),
+    val implementedPans: Set<String> = emptySet(),
 ) {
     val verifiedCount: Int get() = entries.count { it.verified }
 }

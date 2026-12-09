@@ -248,7 +248,8 @@ class BaiduDriveRepository @Inject constructor(
             val advice = if (diag.contains("缺失")) {
                 "STOKEN/BDUSS 缺失——请到「账号」页重新登录百度（登录完成后停留几秒再返回）或粘贴包含 STOKEN 的完整 Cookie"
             } else {
-                "凭证齐全仍被拒——请到「账号」页删除百度后重新登录，若反复出现请导出日志反馈"
+                // v0.10：凭证齐全仍被拒——百度风控对新账号/代理 IP 高度敏感
+                "凭证齐全仍被拒——若开了 VPN/代理请先关闭后到「账号」页删除百度重新登录；新注册账号可能被百度风控限制，换老账号试试；若反复出现请导出日志反馈"
             }
             throw lastErr?.let {
                 IllegalStateException("${it.message}——凭证体检：$diag。$advice")
