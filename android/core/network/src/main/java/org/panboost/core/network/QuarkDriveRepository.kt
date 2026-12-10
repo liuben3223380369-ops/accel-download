@@ -56,7 +56,10 @@ class QuarkDriveRepository @Inject constructor(
     }
 
     private companion object {
-        const val MULTI_URL_MAX = 4
+        // v0.18：4 → 32。总吞吐 ≈ 节点数 × 单节点吞吐（见 NodeScalingPolicy），
+        // 真机日志里 512 连接摊到 4 个节点 = 每节点 128 路过度订阅，
+        // 单连接被压到 7~10KB/s、总速卡在 1.1MB/s——瓶颈是节点数不是连接数。
+        const val MULTI_URL_MAX = 32
     }
 
     override suspend fun getDownloadUrl(fid: String): String {

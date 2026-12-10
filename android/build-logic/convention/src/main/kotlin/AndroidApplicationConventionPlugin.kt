@@ -27,8 +27,8 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
                     minSdk = 26
                     targetSdk = 36
                     // 版本从新仓库起算（简洁语义）
-                    versionCode = 17
-                    versionName = "0.17"
+                    versionCode = 18
+                    versionName = "0.18"
                     testInstrumentationRunner =
                         "androidx.test.runner.AndroidJUnitRunner"
                 }

@@ -93,6 +93,8 @@ class UcDriveRepository @Inject constructor(
     }
 
     private companion object {
-        const val MULTI_URL_MAX = 4
+        // v0.18：4 → 32（与夸克同理——UC 的 download API 同样每次返回
+        // 不同 CDN 节点，节点数才是总吞吐的倍数）
+        const val MULTI_URL_MAX = 32
     }
 }

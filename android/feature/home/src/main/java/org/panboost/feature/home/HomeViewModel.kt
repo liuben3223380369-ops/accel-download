@@ -213,7 +213,12 @@ class HomeViewModel @Inject constructor(
         panel.update { it.copy(downloading = file) }
         viewModelScope.launch {
             try {
-                val urls = repo.getDownloadUrls(file.fid, 4)
+                // v0.18：初始取 8 条直链（=8 个独立 CDN 节点）。
+                // 直链数 = 独立带宽源数量，总吞吐 ≈ N × 单节点吞吐——
+                // 过去只取 4 条，512 连接全压 4 个节点（每节点 128 路），
+                // 单连接被摊到 7KB/s。8 条是「秒开 + 不撞 API 节流」的平衡点，
+                // 后续由 worker 的节点扩容协程按需补到目标节点数。
+                val urls = repo.getDownloadUrls(file.fid, INITIAL_LINKS)
                 if (urls.isEmpty()) {
                     throw IllegalStateException("直链解析失败（空响应）")
                 }
@@ -282,7 +287,7 @@ class HomeViewModel @Inject constructor(
                 for (discovered in crawled.files) {
                     val file = discovered.file
                     try {
-                        val urls = repo.getDownloadUrls(file.fid, 4)
+                        val urls = repo.getDownloadUrls(file.fid, INITIAL_LINKS)
                         if (urls.isEmpty()) {
                             failed++
                             continue
@@ -340,5 +345,16 @@ class HomeViewModel @Inject constructor(
 
     private companion object {
         /** 能力唯一来源在 PanCapabilities（domain 层），此处不再重复维护。 */
+
+        /**
+         * v0.18：初始直链条数（= 初始独立 CDN 节点数）。
+         *
+         * 直链数就是独立带宽源的数量——总吞吐 ≈ 节点数 × 单节点吞吐。
+         * 过去只取 4 条，512 条连接全压 4 个节点（每节点 128 路严重过度
+         * 订阅），单连接被摊到 7KB/s、总速卡在 1.1MB/s。取 8 条是
+         * 「秒开 + 不撞 API 节流」的平衡点：更多节点由 worker 的节点扩容
+         * 协程在下载过程中按 5s 节奏补齐（避免开局一次性打几十次 API）。
+         */
+        const val INITIAL_LINKS = 8
     }
 }

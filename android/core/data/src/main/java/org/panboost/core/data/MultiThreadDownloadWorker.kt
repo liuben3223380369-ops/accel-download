@@ -29,6 +29,7 @@ import org.panboost.core.domain.ChunkPreemptor
 import org.panboost.core.domain.DownloadGuard
 import org.panboost.core.domain.FolderCrawler
 import org.panboost.core.domain.InflightSample
+import org.panboost.core.domain.NodeScalingPolicy
 import org.panboost.core.domain.PanBudget
 import org.panboost.core.domain.PartDigests
 import org.panboost.core.domain.RetryAfter
@@ -329,7 +330,13 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             total < 500L * 1024 * 1024 -> 32
             else -> 64
         }
-        // want = max(分档基数, 线程数×盈余)，再被"总大小/256KB"与 512 封顶
+        // want = max(分档基数, 线程数×盈余)，再被"总大小/256KB"与 4096 封顶
+        //
+        // v0.18：块数上限 512 → 4096。这不是随便放宽的——**块数必须 ≥ 并发
+        // 上限**，否则 `workers = min(并发, 块数)` 会把高并发卡死在块数上
+        // （选 1024 实际只开 512，与 v0.15 修过、v0.14 又引入的是同一个
+        // 病）。云析的"任务池盈余"是 threads×8，512 线程需要 4096 块才
+        // 铺得开。块变小（256KB）单块完成更快，慢片由盈余覆盖。
         val wanted = maxOf(bySizeNblocks, ceilingThreads * BLOCKS_PER_WORKER)
         val nblocks = minOf(
             wanted,
@@ -445,9 +452,17 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         val totalBps = (sum - lastSum).coerceAtLeast(0L) * 1000L / dt
                         // 平均单连接速度 = 本周期总增量 / 周期 / 当前并发
                         val avg = totalBps / climber.limit.coerceAtLeast(1)
-                        // v0.17（云析实证）：单连接效率过低 = 并发摊薄 → 主动降并发，
-                        // 从根上避免"512 路每路 7KB + 抢占风暴"。比吞吐爬山更直接。
-                        climber.onEfficiency(now, avg, samples.size)
+                        // v0.18：**移除** v0.17 的"单连接效率低→降并发"闭环。
+                        //
+                        // 为什么删掉：多节点分摊后单连接速度天然偏低（512 连接
+                        // 摊到 N 个 CDN 节点，每条只剩总带宽/N），这个信号
+                        // 无法区分「节点内过度订阅」和「节点数不够」——两种情况
+                        // 都表现为单连接低，但正确动作截然相反：
+                        //   · 节点数不够 → 应该**加节点**（加直链），不是降并发；
+                        //   · 节点内过度订阅 → 应该降并发。
+                        // 一刀切降并发在多节点场景下必然压死总速（v0.17 的
+                        // 「越改越慢」）。现在把判断交给吞吐爬山 onSample：
+                        // 总吞吐跌才回退并发，这是与节点数无关的纯信号。
                         // v0.16：把实测总吞吐喂给自适应调度器——这是爬山的核心反馈。
                         // 收尾阶段在飞块变少会拉低总吞吐，AdaptiveClimber 内部按
                         // inflight 数识别并跳过，不会误判为并发过高。
@@ -459,6 +474,55 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                             slot.markPreempt()
                             appLog.warn("download", "慢连接抢占：${slot.describe(now)}——掐断换连接续传")
                         }
+                    }
+                }
+                // v0.18：**节点扩容协程**——把并行度的真正瓶颈打开。
+                //
+                // 背景：总吞吐 ≈ 节点数 × 单节点吞吐。真机日志里 512 并发
+                // 只有 4 条直链 = 4 个 CDN 节点，每节点 128 路过度订阅，
+                // 单连接被压到 7~10KB/s、总速卡在 1.1MB/s。瓶颈是**节点数**
+                // 而不是连接数——加连接只是在同一个节点内互相抢带宽。
+                //
+                // 这里按目标节点数（并发上限 ÷ 32 路/节点）持续补链：每次
+                // 扩链都要调一次 download API（拿新 CDN 节点），所以节奏
+                // 由 NodeScalingPolicy 控（≥5s 间隔、每批 ≤4 条），避免
+                // 对同一账号的 API 连发撞风控。
+                //
+                // 扩链是**追加**不是替换——旧链继续下载不受影响，慢链黑名单
+                // 的索引语义也不变（若整体替换会把新链误杀，多链退化回单链）。
+                val expander = launch {
+                    // 不支持多节点的网盘（百度/阿里/蓝奏等 getDownloadUrls
+                    // 只返回 1 条）直接不启动——省掉无谓的 API 调用。
+                    if (!NodeScalingPolicy.supportsMultiNode(pan?.key)) return@launch
+                    val targetNodes = NodeScalingPolicy.targetNodes(ceilingThreads)
+                    while (isActive && !isStopped) {
+                        val now = System.currentTimeMillis()
+                        val plan = NodeScalingPolicy.planExpansion(
+                            currentNodes = linkPool.nodeCount(),
+                            targetNodes = targetNodes,
+                            lastExpandAt = linkPool.lastExpandAt(),
+                            nowMs = now,
+                            expandable = true,
+                        )
+                        if (plan > 0) {
+                            val added = linkPool.expand(plan)
+                            if (added == 0) {
+                                // 该文件/网盘给不出新节点——再试也是白调 API，
+                                // 直接收手（worker 继续用现有节点跑完）
+                                appLog.info(
+                                    "download",
+                                    "节点扩容：无法获得更多 CDN 节点——保持 ${linkPool.nodeCount()} 节点继续",
+                                )
+                                return@launch
+                            }
+                            appLog.info(
+                                "download",
+                                "节点扩容：现 ${linkPool.nodeCount()} 个 CDN 节点" +
+                                    "（目标 $targetNodes），每节点约 " +
+                                    "${NodeScalingPolicy.connectionsPerNode(ceilingThreads, linkPool.nodeCount())} 路连接",
+                            )
+                        }
+                        delay(NodeScalingPolicy.EXPAND_INTERVAL_MS)
                     }
                 }
                 (0 until workers).map { rank ->
@@ -476,6 +540,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                     }
                 }.awaitAll()
                 watchdog.cancel()
+                expander.cancel()
             }
             if (isStopped) {
                 dir.deleteRecursively()
@@ -1541,6 +1606,8 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         private val mutex = Mutex()
         private val lastRefreshAt = AtomicLong(0L)
         private val refreshCount = AtomicInteger(0)
+        /** v0.18：上次**扩容**时刻（与刷新分开计——刷新是换链，扩容是加节点）。 */
+        private val lastExpandAtMs = AtomicLong(Long.MIN_VALUE)
 
         /**
          * 直链批次代号（v7.6.0）。
@@ -1558,6 +1625,63 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         fun snapshot(): List<String> = urls.get()
 
         fun epoch(): Int = epochRef.get()
+
+        /** 当前持有的独立 CDN 节点数（直链条数）。 */
+        fun nodeCount(): Int = urls.get().size
+
+        /** v0.18：上次扩容时刻（毫秒），供 [NodeScalingPolicy] 判节奏。 */
+        fun lastExpandAt(): Long = lastExpandAtMs.get()
+
+        /**
+         * v0.18：**增量扩链**——追加新的独立 CDN 节点直链。
+         *
+         * ## 为什么是「追加」而不是「替换」
+         *
+         * 直链数 = 独立 CDN 节点数 = 总吞吐的倍数（总吞吐 ≈ N × 单节点吞吐）。
+         * 真机日志：512 并发摊到 4 个节点上，每节点 128 路过度订阅，
+         * 单连接被压到 7~10 KB/s，总速卡在 1.1 MB/s——瓶颈是**节点数**
+         * 而不是连接数，追加节点才是提速正路。
+         *
+         * 追加而非替换还有一个关键好处：**慢链黑名单的索引语义不变**
+         * （旧序号仍指向同一条链），所以不需要作废 epoch——若走
+         * `refresh()` 的整体替换路径，旧记录会把新链误杀，多链直接
+         * 退化成单链。
+         *
+         * @param count 希望新增的条数（实际返回可能少于请求数——API
+         *   可能返回重复节点）
+         * @return 实际新增的条数
+         */
+        suspend fun expand(count: Int): Int {
+            if (count <= 0) return 0
+            if (fid.isBlank() || panKey.isBlank()) return 0
+            val repo = repos.forPan(panKey) ?: return 0
+            return mutex.withLock {
+                val cur = urls.get()
+                val fresh = try {
+                    repo.getDownloadUrls(fid, count)
+                } catch (e: Exception) {
+                    log.warn("download", "直链扩容失败：${e.message?.take(60)}")
+                    emptyList()
+                }
+                // 只保留 http(s) 且此前没有的——重复节点不算新增
+                val added = fresh.filter { it.startsWith("http") && !cur.contains(it) }
+                if (added.isEmpty()) {
+                    log.info(
+                        "download",
+                        "直链扩容：未获得新 CDN 节点（该网盘/该文件不提供多节点）——停止扩容",
+                    )
+                    return@withLock 0
+                }
+                urls.set(cur + added)
+                lastExpandAtMs.set(System.currentTimeMillis())
+                log.info(
+                    "download",
+                    "直链扩容：${cur.size} → ${cur.size + added.size} 个 CDN 节点" +
+                        "（总吞吐上限随之提升）",
+                )
+                added.size
+            }
+        }
 
         fun isSlow(epoch: Int, idx: Int): Boolean =
             slowByEpoch[epoch]?.contains(idx) == true
@@ -1600,7 +1724,11 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                     // 会读实时罐，这样签出来的新链与之后下载用的 Cookie
                     // 是同一份会话
                     invalidateCookie()
-                    val fresh = repo.getDownloadUrls(fid, 4)
+                    // v0.18：刷新时取链数与**当前节点数对齐**——刷新是
+                    // 「换一批链」，不该把已经扩到 16 个节点的状态打回 4 个
+                    // （否则一次直链过期就把并行度清零，总速立刻掉下来）。
+                    val keep = urls.get().size.coerceAtLeast(1)
+                    val fresh = repo.getDownloadUrls(fid, keep)
                         .filter { it.startsWith("http") }
                     if (fresh.isEmpty()) {
                         log.warn("download", "直链刷新返回空（登录态可能失效）")
@@ -1980,7 +2108,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         // 而是 wanted=max(分档基数, 线程×8)，worker 循环领取，慢片被盈余覆盖）。
         const val BLOCKS_PER_WORKER = 8
         /** v0.17：块数硬上限（云析同款 512）——再多 Range 请求开销反噬。 */
-        const val MAX_CHUNKS = 512
+        const val MAX_CHUNKS = 4096
         const val AUTO_TUNE_MIN_BYTES = 64L * 1024 * 1024
         // v7.4.0：auto 三档分档阈值与线程数
         const val AUTO_SMALL_FILE_BYTES = 4L * 1024 * 1024

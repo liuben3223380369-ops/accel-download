@@ -4,6 +4,7 @@ android/build/
 android/**/build/
 android/local.properties
 android/.kotlin/
+android/**/.kotlin/
 android/gradle/wrapper/gradle-wrapper.jar
 .gradle/
 .idea/

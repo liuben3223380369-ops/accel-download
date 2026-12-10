@@ -104,9 +104,11 @@ object ChunkPreemptor {
         // 形成"越抢越慢"的死循环——65 秒只下 3%，日志实锤。
         // 云析的真机经验：多数连接 40~80KB/s 时抢占才有效（有快连接可作
         // 参照、慢的是个别落在慢节点的）；当"很多路在飞却全都慢"，说明
-        // 是整站限速或并发摊薄，该做的是降并发（AdaptiveClimber.onEfficiency
-        // 负责），不是掐断重连。限定在飞 ≥ HIGH_LOAD_INFLIGHT 才启用——
-        // 小规模（收尾/低并发）慢链仍要抢，那是用户看到的"99% 卡住"。
+        // 是整站限速或并发摊薄。v0.18：这里不再提"降并发"——多节点分摊
+        // 后单连接天然慢，正确动作是**加节点**（加直链），由
+        // NodeScalingPolicy 负责；掐断重连只会更慢。限定在飞 ≥
+        // HIGH_LOAD_INFLIGHT 才启用——小规模（收尾/低并发）慢链仍要抢，
+        // 那是用户看到的"99% 卡住"。
         val endgame = samples.size <= ENDGAME_INFLIGHT
         if (samples.size >= HIGH_LOAD_INFLIGHT && avgPerConnBps < MIN_BPS) return emptyList()
         val floor = threshold(avgPerConnBps)
