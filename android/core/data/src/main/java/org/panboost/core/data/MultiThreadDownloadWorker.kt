@@ -34,6 +34,7 @@ import org.panboost.core.domain.PanBudget
 import org.panboost.core.domain.PartDigests
 import org.panboost.core.domain.RetryAfter
 import org.panboost.core.domain.SlowLinkJudge
+import org.panboost.core.domain.TransferRateMeter
 import org.panboost.core.logging.AppLog
 import org.panboost.core.network.QuarkApi
 import java.io.File
@@ -428,6 +429,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
 
         val cursor = AtomicInteger(0)
         val doneBytes = AtomicLong(0)
+        val transferRate = TransferRateMeter()
         val textTarget = expectsText(mime)
 
         // v7.7.0：在飞分片登记表——慢连接抢占的判定依据
@@ -441,17 +443,17 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                 // （45s 零字节），救不了**持续低速**——5KB/s 的连接每秒
                 // 都有字节进来，看门狗永远不触发，10MB 的块要跑 34 分钟。
                 val watchdog = launch {
-                    var lastAt = System.currentTimeMillis()
-                    var lastSum = 0L
+                    var lastLoggedLimit = climber.limit
                     while (isActive) {
                         delay(ChunkPreemptor.TICK_MS)
                         val now = System.currentTimeMillis()
-                        val dt = (now - lastAt).coerceAtLeast(1L)
                         val samples = inflight.values.map { it.sample(now) }
-                        val sum = samples.sumOf { it.received }
-                        val totalBps = (sum - lastSum).coerceAtLeast(0L) * 1000L / dt
-                        // 平均单连接速度 = 本周期总增量 / 周期 / 当前并发
-                        val avg = totalBps / climber.limit.coerceAtLeast(1)
+                        // 使用只增不减的实际读取总量。旧逻辑只累加当前在飞块，
+                        // 完成块离开 inflight 后会从总量中消失，把下一周期误算成
+                        // 0 B/s，导致并发停止增长甚至错误回退。
+                        val totalBps = transferRate.sample(now)
+                        // 平均单连接速度按真实在飞连接数计算，而不是按并发上限。
+                        val avg = totalBps / samples.size.coerceAtLeast(1)
                         // v0.18：**移除** v0.17 的"单连接效率低→降并发"闭环。
                         //
                         // 为什么删掉：多节点分摊后单连接速度天然偏低（512 连接
@@ -467,8 +469,14 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         // 收尾阶段在飞块变少会拉低总吞吐，AdaptiveClimber 内部按
                         // inflight 数识别并跳过，不会误判为并发过高。
                         climber.onSample(now, totalBps, samples.size)
-                        lastAt = now
-                        lastSum = sum
+                        val limitNow = climber.limit
+                        if (limitNow != lastLoggedLimit) {
+                            appLog.info(
+                                "download",
+                                "并发调整：$lastLoggedLimit → $limitNow（在飞 ${samples.size} 路）",
+                            )
+                            lastLoggedLimit = limitNow
+                        }
                         for (key in ChunkPreemptor.select(samples, avg, now)) {
                             val slot = inflight[key] ?: continue
                             slot.markPreempt()
@@ -518,8 +526,9 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                             appLog.info(
                                 "download",
                                 "节点扩容：现 ${linkPool.nodeCount()} 个 CDN 节点" +
-                                    "（目标 $targetNodes），每节点约 " +
-                                    "${NodeScalingPolicy.connectionsPerNode(ceilingThreads, linkPool.nodeCount())} 路连接",
+                                    "（目标 $targetNodes），当前每节点约 " +
+                                    "${NodeScalingPolicy.connectionsPerNode(climber.limit, linkPool.nodeCount())} " +
+                                    "路连接（上限 $ceilingThreads）",
                             )
                         }
                         delay(NodeScalingPolicy.EXPAND_INTERVAL_MS)
@@ -533,7 +542,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         if (rank > 0) delay(minOf(rank, STAGGER_CAP) * STAGGER_MS)
                         downloadLoop(
                             client, linkPool, referer, cookieOf, dlUa, workers, total, block,
-                            nblocks, dir, cursor, doneBytes, speedTracker, climber,
+                            nblocks, dir, cursor, doneBytes, speedTracker, transferRate, climber,
                             budget, rank, textTarget, inflight, pan?.key.orEmpty(),
                             gate = progressGate,
                         )
@@ -798,6 +807,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         cursor: AtomicInteger,
         doneBytes: AtomicLong,
         speedTracker: SpeedTracker,
+        transferRate: TransferRateMeter,
         climber: AdaptiveClimber,
         budget: ErrorBudget,
         workerRank: Int,
@@ -811,18 +821,11 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             // 由 doWork 改走单流——继续派块只会再撞出一堆 200
             if (rangeUnsupported.get()) return
             // v7.6.0：AIMD 门控——worker 序号 < 当前配额才干活；
-            // 排队期间顺带推进慢启动时钟（时间驱动，不再依赖块完成）
-            var lastLoggedPermit = -1
+            // 排队期间顺带推进慢启动时钟（时间驱动，不再依赖块完成）。
+            // 排队是正常状态，不逐 worker 写日志；旧实现一次调档可刷数百条
+            // INFO，日志 I/O 会反过来抢占下载线程和磁盘。
             while (!isStopped && workerRank >= climber.limit) {
                 climber.onTick(System.currentTimeMillis())
-                val permitNow = climber.limit
-                if (permitNow != lastLoggedPermit) {
-                    lastLoggedPermit = permitNow
-                    appLog.info(
-                        "download",
-                        "并发 $permitNow（worker#$workerRank 排队）",
-                    )
-                }
                 delay(50)
             }
             if (isStopped) return
@@ -880,7 +883,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         fetchBlock(
                             client, linkPool, linkIdx, referer, cookieOf,
                             start, endExclusive, partFile, dlUa, climber, budget, expectsText, slot,
-                            partDigests, i,
+                            partDigests, i, transferRate, speedTracker,
                         )
                         break
                     } catch (e: PreemptedException) {
@@ -932,7 +935,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             }
             budget.onSuccess()
             doneBytes.addAndGet(partFile.length())
-            speedTracker.add(partFile.length())
+            // 速度已在读取循环按实际字节累计，此处不能再加整块长度。
             // v0.16：并发增长改由看门狗的吞吐反馈（AdaptiveClimber.onSample）驱动
             // v5.5.0：进度节流（setProgress 是 WorkManager IPC）
             // v0.14：节流必须**任务级全局**——旧实现 lastReport/lastLog
@@ -987,6 +990,10 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         digests: PartDigests? = null,
         /** v8.3.0：当前块序号（摘要索引）。 */
         blockIndex: Int = -1,
+        /** 实际网络读取累计，供看门狗计算单调吞吐。 */
+        transferRate: TransferRateMeter,
+        /** 界面速度窗口，同样按实际读取更新。 */
+        speedTracker: SpeedTracker,
     ) {
         val wantLen = endExclusive - start
         var attempt = 0
@@ -1075,6 +1082,9 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                                 if (take > 0) {
                                     o.write(it, 0, take)
                                     digests?.update(blockIndex, it, take)
+                                    transferRate.addBytes(take.toLong())
+                                    speedTracker.add(take.toLong())
+                                    slot?.received?.addAndGet(take.toLong())
                                     totalWritten += take
                                 }
                             }
@@ -1090,6 +1100,9 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                                 o.write(buf, 0, take)
                                 digests?.update(blockIndex, buf, take)
                                 totalWritten += take
+                                // 按每次实际读取累计，完成块从在飞表移除也不会丢统计。
+                                transferRate.addBytes(take.toLong())
+                                speedTracker.add(take.toLong())
                                 // v7.7.0：给看门狗喂采样，并检查抢占标志。
                                 // 已写字节全部保留，下一轮从 partFile.length() 续传。
                                 slot?.received?.addAndGet(take.toLong())
@@ -2033,16 +2046,26 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         }
     }
 
-    /** 滑动窗口速率（v5.0.0）。 */
+    /** 滑动窗口速率；按实际读取累计，窗口内最多每 100ms 留一个样本。 */
     private class SpeedTracker {
-        private val samples = ArrayDeque<Pair<Long, Long>>(16)
+        private val samples = ArrayDeque<Pair<Long, Long>>(64)
+        private var totalBytes = 0L
 
         fun add(deltaBytes: Long) {
+            if (deltaBytes <= 0) return
             synchronized(samples) {
+                totalBytes += deltaBytes
                 val now = System.currentTimeMillis()
-                val last = samples.lastOrNull()?.second ?: 0L
-                samples.addLast(now to last + deltaBytes)
-                while (samples.size > 16) samples.removeFirst()
+                val last = samples.lastOrNull()
+                when {
+                    last == null -> samples.addLast(now to totalBytes)
+                    now - last.first >= 100L -> samples.addLast(now to totalBytes)
+                    samples.size > 1 -> {
+                        // 合并高频读取样本，但必须保留窗口起点，避免 dt 永远为零。
+                        samples.removeLast()
+                        samples.addLast(now to totalBytes)
+                    }
+                }
                 while (samples.size > 2 &&
                     now - samples.first().first > 5_000
                 ) samples.removeFirst()
