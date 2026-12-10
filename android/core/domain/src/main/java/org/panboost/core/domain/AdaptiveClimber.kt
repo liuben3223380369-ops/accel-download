@@ -63,6 +63,8 @@ class AdaptiveClimber(
     /** 稳态试探间隔：连续试探无收益就指数拉长。 */
     private var probeIntervalMs = MIN_PROBE_INTERVAL_MS
     private var lastProbeAt = NOT_STARTED
+    /** v0.17：单连接效率检查时刻。 */
+    private var lastEffCheckAt = NOT_STARTED
 
     /**
      * 时间驱动慢启动（排队中的 worker 周期调用）。
@@ -155,6 +157,30 @@ class AdaptiveClimber(
     }
 
     /**
+     * v0.17：单连接效率反馈（云析实证的补充闭环）。
+     *
+     * 当"平均单连接速度"长期低于 [EFFICIENCY_FLOOR_BPS]，说明并发已经高到
+     * 把带宽摊薄（云析日志：512 路每路 7KB/s）——此时该降并发，而不是靠
+     * 抢占去掐断重连（那会形成重连风暴）。反之效率健康则不动。
+     *
+     * 只在 CRUISE 阶段生效；[inflight] 过少（收尾）时跳过，避免误判。
+     * @param avgPerConnBps 本周期平均单连接速度（字节/秒）
+     * @return 调整后的并发上限
+     */
+    fun onEfficiency(nowMs: Long, avgPerConnBps: Long, inflight: Int): Int {
+        if (phase != Phase.CRUISE) return limit
+        if (inflight < maxOf(floor, limit / 2)) return limit  // 收尾/在飞不足，不判
+        if (nowMs - lastEffCheckAt < EFFICIENCY_CHECK_MS) return limit
+        lastEffCheckAt = nowMs
+        if (avgPerConnBps > 0 && avgPerConnBps < EFFICIENCY_FLOOR_BPS) {
+            // 效率过低 = 并发摊薄，降一档让每路吃回 bandwidth
+            limit = (limit * EFFICIENCY_NUM / EFFICIENCY_DEN).coerceIn(floor, ceiling)
+            lastBps = 0L  // 重置吞吐基线，让下一次 onSample 重新校准
+        }
+        return limit
+    }
+
+    /**
      * 撞限流（429/412/503/挑战页）：立即乘性回退并进入冷却。
      * [nowMs] 为 -1 时不记冷却时刻（兼容旧调用）。
      */
@@ -196,6 +222,15 @@ class AdaptiveClimber(
         const val MIN_PROBE_INTERVAL_MS = 6_000L
         const val MAX_PROBE_INTERVAL_MS = 60_000L
         const val MAX_CATCH_UP_STEPS = 4L
+
+        /** v0.17：单连接效率下限——低于此值(云析实测正常 40~80KB/s)判为并发摊薄。 */
+        const val EFFICIENCY_FLOOR_BPS = 20L * 1024
+        /** 效率检查周期（每 5s 一次，与看门狗同频）。 */
+        const val EFFICIENCY_CHECK_MS = 5_000L
+        /** 效率过低时的降幅：×0.75，温和收敛避免震荡。 */
+        const val EFFICIENCY_NUM = 3
+        const val EFFICIENCY_DEN = 4
+
         private const val NOT_STARTED = -1L
     }
 }

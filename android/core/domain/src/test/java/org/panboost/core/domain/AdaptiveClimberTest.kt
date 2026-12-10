@@ -130,6 +130,39 @@ class AdaptiveClimberTest {
     }
 
     @Test
+    fun `单连接效率过低时主动降并发`() {
+        // v0.17：云析实证——512 路每路 7KB/s = 并发摊薄，应降并发
+        val c = climber(ceiling = 512, start = 32)
+        c.toCruise()
+        // 慢启动会把 limit 推到 32，先手动通过吞吐爬山抬高到 128 模拟高负载
+        repeat(20) { c.onSample(20_000L + it * 3_000L, 1_000_000L + it * 100_000L) }
+        val before = c.limit
+        assertTrue("前置：limit 应被抬高到 >32，实际 $before", before > 32)
+        // 效率骤降到 7KB/s（低于 20KB 下限），在飞充足 → 应降并发
+        val after = c.onEfficiency(200_000L, 7 * 1024, inflight = before)
+        assertTrue("效率过低应降并发：$before → $after", after < before)
+    }
+
+    @Test
+    fun `单连接效率健康时不降并发`() {
+        val c = climber(ceiling = 512, start = 32)
+        c.toCruise()
+        val before = c.limit
+        val after = c.onEfficiency(200_000L, 60 * 1024, inflight = before)
+        assertEquals("效率健康(60KB/s)不应动并发", before, after)
+    }
+
+    @Test
+    fun `收尾在飞不足时效率反馈不误判`() {
+        val c = climber(ceiling = 512, start = 32)
+        c.toCruise()
+        val before = c.limit
+        // inflight 很少（收尾），即使效率低也不降
+        val after = c.onEfficiency(200_000L, 5 * 1024, inflight = 2)
+        assertEquals("收尾阶段不应因效率低降并发", before, after)
+    }
+
+    @Test
     fun `describe含关键状态`() {
         val c = climber()
         val s = c.describe()

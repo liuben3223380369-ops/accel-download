@@ -161,6 +161,29 @@ class ChunkPreemptorTest {
     }
 
     @Test
+    fun `全局都慢时不抢占避免重连风暴`() {
+        // v0.17：512 路每路 7KB/s（avg 低于绝对下限 12KB），非收尾阶段
+        // 全被判慢——此时抢占只会重连风暴，必须整体跳过。
+        val s = (0 until 12).map { sample("c$it", lastBps = 7 * 1024) }
+        assertEquals(
+            "高并发(12路)+全局慢(avg=7KB<12KB)不应抢任何片",
+            0,
+            ChunkPreemptor.select(s, avgPerConnBps = 7 * 1024, nowMs = now).size,
+        )
+    }
+
+    @Test
+    fun `收尾阶段全局慢仍抢占`() {
+        // 只剩 2 路在磨（endgame），即使平均低也要重连去救"99%卡住"
+        val s = listOf(
+            sample("a", lastBps = 7 * 1024),
+            sample("b", lastBps = 6 * 1024),
+        )
+        val picked = ChunkPreemptor.select(s, avgPerConnBps = 6 * 1024, nowMs = now)
+        assertTrue("收尾仍应抢占（两路都慢，最多抢 MAX_PER_TICK 路）", picked.isNotEmpty())
+    }
+
+    @Test
     fun `空列表不炸`() {
         assertTrue(ChunkPreemptor.select(emptyList(), 0, now).isEmpty())
     }

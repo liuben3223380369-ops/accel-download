@@ -75,6 +75,9 @@ object ChunkPreemptor {
     /** 收尾判定：在飞分片不超过这个数，就认为其余连接已无事可做。 */
     const val ENDGAME_INFLIGHT = 3
 
+    /** v0.17：在飞达到此数且全局都慢，判定为并发摊薄（非个别慢链），跳过抢占。 */
+    const val HIGH_LOAD_INFLIGHT = 8
+
     /** 收尾时的最小存活时间：比常规门槛短得多，但也要避开刚建连的爬坡期。 */
     const val ENDGAME_MIN_AGE_MS = 3_000L
 
@@ -95,8 +98,18 @@ object ChunkPreemptor {
         nowMs: Long,
     ): List<String> {
         if (samples.isEmpty()) return emptyList()
-        val floor = threshold(avgPerConnBps)
+        // v0.17（云析实证修正）：高并发 + 全局都慢时不抢占。
+        // v0.16 的抢占风暴：512 路每路只有 7KB/s（低于绝对下限 12KB），
+        // 全被判"慢连接"，每 5 秒掐断一批、重连握手 + TCP 爬坡又变慢，
+        // 形成"越抢越慢"的死循环——65 秒只下 3%，日志实锤。
+        // 云析的真机经验：多数连接 40~80KB/s 时抢占才有效（有快连接可作
+        // 参照、慢的是个别落在慢节点的）；当"很多路在飞却全都慢"，说明
+        // 是整站限速或并发摊薄，该做的是降并发（AdaptiveClimber.onEfficiency
+        // 负责），不是掐断重连。限定在飞 ≥ HIGH_LOAD_INFLIGHT 才启用——
+        // 小规模（收尾/低并发）慢链仍要抢，那是用户看到的"99% 卡住"。
         val endgame = samples.size <= ENDGAME_INFLIGHT
+        if (samples.size >= HIGH_LOAD_INFLIGHT && avgPerConnBps < MIN_BPS) return emptyList()
+        val floor = threshold(avgPerConnBps)
         val picked = ArrayList<String>(MAX_PER_TICK)
         for (s in samples.sortedBy { it.lastBps }) {
             if (picked.size >= MAX_PER_TICK) break

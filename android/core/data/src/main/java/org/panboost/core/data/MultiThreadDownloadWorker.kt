@@ -315,28 +315,43 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         // 用实测吞吐现场探测，因此同一个网盘不同网络环境能跑出不同最优值。
         val ceilingThreads = requestedThreads.coerceIn(1, MAX_THREADS)
 
-        // ---- 块模型（v0.15：解除块数对高并发的反向限制） ----
-        // 块下限按线程数动态退让——高并发时允许更小块，保证
-        // nblocks ≥ threads（每个 worker 至少一块）。低并发仍用大块保留
-        // "单连接吃满吞吐"收益。
-        val dynamicMinPiece = minOf(MIN_PIECE, total / ceilingThreads.toLong().coerceAtLeast(1))
-            .coerceAtLeast(64L * 1024)  // 保底 64KB，避免块碎到爆量请求
-        val block = (total / (ceilingThreads.toLong() * BLOCKS_PER_WORKER))
-            .coerceIn(dynamicMinPiece, MAX_PIECE)
-        val nblocks = ((total + block - 1) / block).toInt()
+        // ---- 块模型（v0.17：照云析 chunkCountFor——256KB 下限 + 任务池盈余） ----
+        // v0.16 用 4MB 下限把 534MB 只切成 513 块、每块 1MB：单连接 7KB/s
+        // 时一块要跑 150 秒，抢占看门狗在长连接上反复掐断 → 净速归零。
+        // 云析实证：块下限 256KB（MIN_CHUNK_BYTES），且块数 = threads×8
+        // 的"任务池盈余"——单块 256KB 在 40KB/s 下约 6 秒完成，慢块由其他
+        // worker 继续领新片覆盖，不靠掐断重连去救。
+        // 块数下限也随文件大小分档（云析 bySize）：小文件不切碎。
+        val minChunkBytes = 256L * 1024
+        val bySizeNblocks = when {
+            total < 5L * 1024 * 1024 -> 1
+            total < 50L * 1024 * 1024 -> 8
+            total < 500L * 1024 * 1024 -> 32
+            else -> 64
+        }
+        // want = max(分档基数, 线程数×盈余)，再被"总大小/256KB"与 512 封顶
+        val wanted = maxOf(bySizeNblocks, ceilingThreads * BLOCKS_PER_WORKER)
+        val nblocks = minOf(
+            wanted,
+            (total / minChunkBytes).toInt().coerceAtLeast(1),
+            MAX_CHUNKS,
+        ).coerceAtLeast(1)
+        val block = (total + nblocks - 1) / nblocks
         // worker 数量按上限开满；实际并发由 AdaptiveClimber.limit 门控
         val workers = ceilingThreads.coerceAtMost(nblocks)
         val ceiling = workers.coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
 
-        // v0.16：起步值——PanBudget 实测拐点只作为"保守起步"，不再是硬上限。
-        // 迅雷从 16 起步（避免一上来 512 触发大面积 503），但爬山会在吞吐
-        // 有收益时继续往上探；夸克/UC 从经验安全值起步。起步后全自动。
+        // v0.17（云析实证修正）：起步必须保守，绝不再拿 PanBudget 拐点当起步值。
+        // v0.16 的致命错误：PanBudget.forPan(quark)=512 → start=512 → 慢启动瞬间
+        // 结束、512 路同时建连，单连接被压到 7KB/s，抢占看门狗疯狂掐断重连，
+        // 65 秒只下 3%——日志实锤"越改越慢"。
+        // 云析（CYQawa/YunX）真机稳定 MB 级的核心：默认 32 线程起步，单连接
+        // 40~80KB/s，根本不触发抢占，靠"任务池盈余 + 尾部收缩"抗慢片，而非
+        // 用抢占去救慢连接。这里照搬：起步 16（迅雷 8 避 503），按实测吞吐
+        // 爬山向上探，天花板仍是用户选择值。
         val budgetCap = PanBudget.forPan(pan?.key)
-        val startAt = if (budgetCap > 0) {
-            minOf(budgetCap, ceiling).coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
-        } else {
-            minOf(AdaptiveClimber.CRUISE_START, ceiling).coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
-        }
+        val safeStart = if (pan?.key == "xunlei") 8 else AdaptiveClimber.CRUISE_START / 2
+        val startAt = minOf(safeStart, ceiling).coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
         val climber = AdaptiveClimber(
             floor = AdaptiveClimber.MIN_LIMIT,
             ceiling = ceiling,
@@ -345,9 +360,9 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         )
         appLog.info(
             "download",
-            "自适应调度：${pan?.name ?: pan?.key ?: "直链"} 从 $startAt 起步，" +
-                "上限 $ceiling（用户选择 $workers）——按实测吞吐自动爬山，撞限流退避后自动恢复；" +
-                if (budgetCap > 0) " 起步参考实测拐点 $budgetCap" else "",
+            "自适应调度（云析式保守起步）：${pan?.name ?: pan?.key ?: "直链"} 从 $startAt 起步，" +
+                "上限 $ceiling（用户选择 $workers）——按实测吞吐爬山，撞限流退避后自动恢复" +
+                if (budgetCap > 0 && budgetCap < ceiling) "；该盘拐点参考 $budgetCap" else "",
         )
         // v7.8.0：分片目录按**稳定任务 id** 命名（旧实现用 work id，
         // 重试即新 id → 新目录 → 上次进度全废）
@@ -430,6 +445,9 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         val totalBps = (sum - lastSum).coerceAtLeast(0L) * 1000L / dt
                         // 平均单连接速度 = 本周期总增量 / 周期 / 当前并发
                         val avg = totalBps / climber.limit.coerceAtLeast(1)
+                        // v0.17（云析实证）：单连接效率过低 = 并发摊薄 → 主动降并发，
+                        // 从根上避免"512 路每路 7KB + 抢占风暴"。比吞吐爬山更直接。
+                        climber.onEfficiency(now, avg, samples.size)
                         // v0.16：把实测总吞吐喂给自适应调度器——这是爬山的核心反馈。
                         // 收尾阶段在飞块变少会拉低总吞吐，AdaptiveClimber 内部按
                         // inflight 数识别并跳过，不会误判为并发过高。
@@ -1957,16 +1975,12 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         const val SMALL_FILE_THREADS = 16
         const val AUTO_MAX_THREADS = 512
 
-        // v3.2.8 引擎块模型常量
+        // v0.17（云析实证）块模型常量：
+        // BLOCKS_PER_WORKER=8 = 任务池盈余倍数（不是每 worker 固定 8 块，
+        // 而是 wanted=max(分档基数, 线程×8)，worker 循环领取，慢片被盈余覆盖）。
         const val BLOCKS_PER_WORKER = 8
-        // v0.14：块下限 512KB → 4MB。512 线程 × 512KB 块 = 每连接
-        // 只拉半兆就换请求，TCP 爬坡/TLS 复用红利率极低，且高频
-        // Range 小请求本身是 CDN 限速惩罚的触发器（真机日志：256
-        // 并发单连接仅 15~27KB/s）。4MB 块让单连接有足够时间吃满
-        // 稳态吞吐，请求数同步降 8 倍；大文件仍被 MAX_PIECE 64MB 封顶。
-        const val MIN_PIECE = 4L * 1024 * 1024
-        // v6.0.0：对齐 OpenList PartSize=10MB
-        const val MAX_PIECE = 64L * 1024 * 1024
+        /** v0.17：块数硬上限（云析同款 512）——再多 Range 请求开销反噬。 */
+        const val MAX_CHUNKS = 512
         const val AUTO_TUNE_MIN_BYTES = 64L * 1024 * 1024
         // v7.4.0：auto 三档分档阈值与线程数
         const val AUTO_SMALL_FILE_BYTES = 4L * 1024 * 1024
