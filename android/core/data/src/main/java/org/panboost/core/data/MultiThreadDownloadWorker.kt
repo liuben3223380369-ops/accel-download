@@ -24,7 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.panboost.core.domain.Aimd
+import org.panboost.core.domain.AdaptiveClimber
 import org.panboost.core.domain.ChunkPreemptor
 import org.panboost.core.domain.DownloadGuard
 import org.panboost.core.domain.FolderCrawler
@@ -184,9 +184,6 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         val mime = inputData.getString(MockDownloadWorker.KEY_MIME)
             ?: "application/octet-stream"
         val threadsChoice = inputData.getInt(KEY_THREADS, DEFAULT_THREADS)
-        // v0.15：全局下载偏好（对所有入口生效，不再只有"粘贴直链"能选线程）
-        val rampMode = inputData.getBoolean(KEY_RAMP, false)
-        val ignoreCap = inputData.getBoolean(KEY_IGNORE_CAP, false)
         // v6.2.0：网盘无关的下载上下文（根治三处写死夸克）——
         // panKey 经 DownloadTask 传入；URL 兜底反查（直链/历史重跑）
         val pan = panFor(inputData.getString(KEY_PAN), url)
@@ -313,68 +310,45 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             threadsChoice.coerceIn(1, MAX_THREADS)
         }
 
-        // v7.7.0：按网盘实测拐点夹一道（PanBudget）
-        // 迅雷单 IP 封 16 条，超了**不是变慢而是 CDN 大面积 503**——
-        // 这是服务端硬约束。v0.15：新增 ignoreCap 开关，用户可显式选择
-        // 无视保护（风险自负）；默认仍夹，避免不知情的用户踩 503。
-        val threads = if (ignoreCap) {
-            if (PanBudget.wasClamped(pan?.key, requestedThreads)) {
-                appLog.warn(
-                    "download",
-                    "用户已开启『突破限速保护』：$requestedThreads 线程无视 " +
-                        "${pan?.name ?: pan?.key} 实测拐点 ${PanBudget.forPan(pan?.key)}，" +
-                        "若出现 503/变慢请关闭该开关",
-                )
-            }
-            requestedThreads
-        } else {
-            val capped = PanBudget.clamp(pan?.key, requestedThreads)
-            if (capped != requestedThreads) {
-                appLog.info(
-                    "download",
-                    "并发 $requestedThreads → $capped：${pan?.name ?: pan?.key} 实测拐点 " +
-                        "${PanBudget.forPan(pan?.key)} 条，超出易触发限流/503" +
-                        "（可在下载页开启『突破限速保护』强制满速）",
-                )
-            }
-            capped
-        }
+        // v0.16：并发上限 = 用户选择/auto 探针值。不再硬夹——
+        // PanBudget 静态表降级为"起步参考"（见下），真正的天花板由爬山算法
+        // 用实测吞吐现场探测，因此同一个网盘不同网络环境能跑出不同最优值。
+        val ceilingThreads = requestedThreads.coerceIn(1, MAX_THREADS)
 
         // ---- 块模型（v0.15：解除块数对高并发的反向限制） ----
-        // v0.14 把块下限设为 4MB，副作用是 1GB 文件只切成 256 块，
-        // workers=min(选的线程, 256)——选 1024 实际只开 256，线程选择形同虚设。
-        // 修复：块下限按线程数动态退让——高并发时允许更小块，保证
-        // nblocks ≥ threads（每个 worker 至少一块）。低并发仍用 4MB 大块
-        // 保留 v0.14 的"单连接吃满吞吐"收益。
-        val dynamicMinPiece = minOf(MIN_PIECE, total / threads.toLong().coerceAtLeast(1))
+        // 块下限按线程数动态退让——高并发时允许更小块，保证
+        // nblocks ≥ threads（每个 worker 至少一块）。低并发仍用大块保留
+        // "单连接吃满吞吐"收益。
+        val dynamicMinPiece = minOf(MIN_PIECE, total / ceilingThreads.toLong().coerceAtLeast(1))
             .coerceAtLeast(64L * 1024)  // 保底 64KB，避免块碎到爆量请求
-        val block = (total / (threads.toLong() * BLOCKS_PER_WORKER))
+        val block = (total / (ceilingThreads.toLong() * BLOCKS_PER_WORKER))
             .coerceIn(dynamicMinPiece, MAX_PIECE)
         val nblocks = ((total + block - 1) / block).toInt()
-        val workers = threads.coerceAtMost(nblocks)
-        val ceiling = workers.coerceAtLeast(Aimd.MIN_LIMIT)
-        val aimd = if (rampMode) {
-            // v0.15 渐进加速：从 8 条起步，时间驱动翻倍爬到用户选的线程数；
-            // 撞限流回退后安静 3s 自动恢复慢启动，能重新爬回目标（旧版缺陷）。
-            val rampStart = minOf(Aimd.DEFAULT_START, ceiling).coerceAtLeast(Aimd.MIN_LIMIT)
-            appLog.info(
-                "download",
-                "并发控制（渐进加速）：从 $rampStart 起步，按时间翻倍爬到 $ceiling；" +
-                    "撞限流回退后 3s 自动恢复",
-            )
-            Aimd(
-                floor = Aimd.MIN_LIMIT, ceiling = ceiling, start = rampStart,
-                recoverAfterMs = Aimd.RECOVER_MS,
-            )
+        // worker 数量按上限开满；实际并发由 AdaptiveClimber.limit 门控
+        val workers = ceilingThreads.coerceAtMost(nblocks)
+        val ceiling = workers.coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
+
+        // v0.16：起步值——PanBudget 实测拐点只作为"保守起步"，不再是硬上限。
+        // 迅雷从 16 起步（避免一上来 512 触发大面积 503），但爬山会在吞吐
+        // 有收益时继续往上探；夸克/UC 从经验安全值起步。起步后全自动。
+        val budgetCap = PanBudget.forPan(pan?.key)
+        val startAt = if (budgetCap > 0) {
+            minOf(budgetCap, ceiling).coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
         } else {
-            // 云析模式（默认）：固定目标并发直接起跑，撞限流不降并发。
-            appLog.info(
-                "download",
-                "并发控制（固定模式）：$ceiling 并发（用户选择 $workers），撞限流不降并发" +
-                    if (rampMode) "" else "（可在下载页开启『渐进加速』)",
-            )
-            Aimd(floor = ceiling, ceiling = ceiling, start = ceiling)
+            minOf(AdaptiveClimber.CRUISE_START, ceiling).coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
         }
+        val climber = AdaptiveClimber(
+            floor = AdaptiveClimber.MIN_LIMIT,
+            ceiling = ceiling,
+            start = startAt,
+            recoverAfterMs = AdaptiveClimber.RECOVER_MS,
+        )
+        appLog.info(
+            "download",
+            "自适应调度：${pan?.name ?: pan?.key ?: "直链"} 从 $startAt 起步，" +
+                "上限 $ceiling（用户选择 $workers）——按实测吞吐自动爬山，撞限流退避后自动恢复；" +
+                if (budgetCap > 0) " 起步参考实测拐点 $budgetCap" else "",
+        )
         // v7.8.0：分片目录按**稳定任务 id** 命名（旧实现用 work id，
         // 重试即新 id → 新目录 → 上次进度全废）
         val dir = File(appContext.cacheDir, "parts_$taskId")
@@ -427,7 +401,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
 
         appLog.info(
             "download",
-            "$fileName：$threads 线程 / $nblocks 块（${block / 1024}KB/块）",
+            "$fileName：上限 $ceilingThreads 线程 / $nblocks 块（${block / 1024}KB/块）",
         )
 
         val cursor = AtomicInteger(0)
@@ -453,9 +427,13 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         val dt = (now - lastAt).coerceAtLeast(1L)
                         val samples = inflight.values.map { it.sample(now) }
                         val sum = samples.sumOf { it.received }
+                        val totalBps = (sum - lastSum).coerceAtLeast(0L) * 1000L / dt
                         // 平均单连接速度 = 本周期总增量 / 周期 / 当前并发
-                        val avg = (sum - lastSum).coerceAtLeast(0L) * 1000L / dt /
-                            aimd.limit.coerceAtLeast(1)
+                        val avg = totalBps / climber.limit.coerceAtLeast(1)
+                        // v0.16：把实测总吞吐喂给自适应调度器——这是爬山的核心反馈。
+                        // 收尾阶段在飞块变少会拉低总吞吐，AdaptiveClimber 内部按
+                        // inflight 数识别并跳过，不会误判为并发过高。
+                        climber.onSample(now, totalBps, samples.size)
                         lastAt = now
                         lastSum = sum
                         for (key in ChunkPreemptor.select(samples, avg, now)) {
@@ -473,7 +451,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         if (rank > 0) delay(minOf(rank, STAGGER_CAP) * STAGGER_MS)
                         downloadLoop(
                             client, linkPool, referer, cookieOf, dlUa, workers, total, block,
-                            nblocks, dir, cursor, doneBytes, speedTracker, aimd,
+                            nblocks, dir, cursor, doneBytes, speedTracker, climber,
                             budget, rank, textTarget, inflight, pan?.key.orEmpty(),
                             gate = progressGate,
                         )
@@ -489,7 +467,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             reportProgress(doneBytes.get(), total, speedTracker.rate())
             appLog.info(
                 "download",
-                "全块完成：$nblocks 块 / ${aimd.describe()}",
+                "全块完成：$nblocks 块 / ${climber.describe()}",
             )
 
             // ---- v7.9.0：顺序落盘装配（免合并 + 提交偏移崩溃恢复） ----
@@ -514,12 +492,12 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             dir.deleteRecursively()
             appLog.info(
                 "download",
-                "完成：$fileName（${fmt(speedTracker.rate())}/s，$threads 线程）",
+                "完成：$fileName（${fmt(speedTracker.rate())}/s，${climber.limit} 并发 / 上限 $ceilingThreads）",
             )
             // v7.6.0：记住该网盘"已验证安全"的并发上界——下次任务
             // 直接从这儿起步，不必重新撞一遍 CDN 的并发墙
             concurrencyMemory.record(
-                pan?.key.orEmpty(), aimd.limit, aimd.throttledCount > 0,
+                pan?.key.orEmpty(), climber.limit, climber.throttledCount > 0,
             )
             // v7.3.0：完成通知（点击跳 App）
             notifyDone(fileName, total)
@@ -550,8 +528,8 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             if (isStopped) dir.deleteRecursively()
             // v7.6.0：只有"撞过限流"的失败才下调记忆值——磁盘满/取消
             // 这类失败与并发无关，不能污染学习结果
-            if (aimd.throttledCount > 0) {
-                concurrencyMemory.record(pan?.key.orEmpty(), aimd.limit, throttled = true)
+            if (climber.throttledCount > 0) {
+                concurrencyMemory.record(pan?.key.orEmpty(), climber.limit, throttled = true)
             }
             appLog.error("download", "失败：$fileName——${e.message?.take(80)}")
             // v8.3.0：任务级自动重试（对齐 aria2/N_m3u8DL-RE/ABDM/云析——
@@ -737,7 +715,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         cursor: AtomicInteger,
         doneBytes: AtomicLong,
         speedTracker: SpeedTracker,
-        aimd: Aimd,
+        climber: AdaptiveClimber,
         budget: ErrorBudget,
         workerRank: Int,
         expectsText: Boolean,
@@ -752,9 +730,9 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             // v7.6.0：AIMD 门控——worker 序号 < 当前配额才干活；
             // 排队期间顺带推进慢启动时钟（时间驱动，不再依赖块完成）
             var lastLoggedPermit = -1
-            while (!isStopped && workerRank >= aimd.limit) {
-                aimd.onTick(System.currentTimeMillis())
-                val permitNow = aimd.limit
+            while (!isStopped && workerRank >= climber.limit) {
+                climber.onTick(System.currentTimeMillis())
+                val permitNow = climber.limit
                 if (permitNow != lastLoggedPermit) {
                     lastLoggedPermit = permitNow
                     appLog.info(
@@ -818,7 +796,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                     try {
                         fetchBlock(
                             client, linkPool, linkIdx, referer, cookieOf,
-                            start, endExclusive, partFile, dlUa, aimd, budget, expectsText, slot,
+                            start, endExclusive, partFile, dlUa, climber, budget, expectsText, slot,
                             partDigests, i,
                         )
                         break
@@ -872,8 +850,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             budget.onSuccess()
             doneBytes.addAndGet(partFile.length())
             speedTracker.add(partFile.length())
-            // v7.6.0：AIMD 加性增长（慢启动阶段由 onTick 推进）
-            aimd.onSuccess()
+            // v0.16：并发增长改由看门狗的吞吐反馈（AdaptiveClimber.onSample）驱动
             // v5.5.0：进度节流（setProgress 是 WorkManager IPC）
             // v0.14：节流必须**任务级全局**——旧实现 lastReport/lastLog
             // 是 worker 局部变量，512 个 worker 各自节流 = 每秒上千次
@@ -890,7 +867,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                 appLog.info(
                     "download",
                     "进度 $pct%（${done / 1024 / 1024}/${total / 1024 / 1024}MB）" +
-                            " ${fmt(speedTracker.rate())}/s 并发${aimd.limit}/$maxWorkers",
+                            " ${fmt(speedTracker.rate())}/s 并发${climber.limit}/$maxWorkers",
                 )
             }
             // 块间随机抖动（防风控：避免完美等间隔请求）
@@ -918,7 +895,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         endExclusive: Long,
         partFile: File,
         dlUa: String,
-        aimd: Aimd? = null,
+        climber: AdaptiveClimber? = null,
         budget: ErrorBudget,
         expectsText: Boolean,
         /** v7.7.0：在飞分片登记项（看门狗采样 + 主动掐断用）；null = 不参与抢占。 */
@@ -1094,12 +1071,12 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                 DownloadGuard.Verdict.CHALLENGE -> {
                     // 挑战页无法在 Worker 内交互式通过：砍并发 + 退避，
                     // 并把原因写进日志（用户可在「账号」页重新登录后重跑）
-                    aimd?.onThrottled(System.currentTimeMillis())
+                    climber?.onThrottled(System.currentTimeMillis())
                     attempt++
                     appLog.warn(
                         "download",
                         "命中验证挑战页（${DownloadGuard.describe(verdict)}）" +
-                            "——${aimd?.describe() ?: ""}，退避 ${CHALLENGE_BACKOFF_MS}ms；" +
+                            "——${climber?.describe() ?: ""}，退避 ${CHALLENGE_BACKOFF_MS}ms；" +
                             "若持续失败请到「账号」页重新登录该网盘",
                     )
                     delay(CHALLENGE_BACKOFF_MS)
@@ -1107,7 +1084,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
 
                 DownloadGuard.Verdict.RATE_LIMITED,
                 DownloadGuard.Verdict.SERVER_ERROR -> {
-                    aimd?.onThrottled(System.currentTimeMillis())
+                    climber?.onThrottled(System.currentTimeMillis())
                     attempt++
                     val local = BACKOFF_MS[minOf(attempt - 1, BACKOFF_MS.size - 1)]
                     // v8.3.0：尊重服务端 Retry-After（反风控）——服务端明确
@@ -1115,7 +1092,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                     val wait = RetryAfter.resolve(retryAfterHeader, local)
                     appLog.warn(
                         "download",
-                        "${DownloadGuard.describe(verdict)}：${aimd?.describe() ?: ""}，" +
+                        "${DownloadGuard.describe(verdict)}：${climber?.describe() ?: ""}，" +
                             "退避 ${wait}ms" +
                             if (retryAfterHeader != null) "（遵循 Retry-After: $retryAfterHeader）" else "",
                     )
@@ -1950,10 +1927,6 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         const val KEY_URLS = "urls"
         const val KEY_THREADS = "threads"
         const val KEY_SPEED = "speed"
-
-        /** v0.15：渐进加速 / 突破限速保护（全局下载偏好下发）。 */
-        const val KEY_RAMP = "ramp"
-        const val KEY_IGNORE_CAP = "ignoreCap"
 
         /** v7.5.0：网盘文件 id（直链过期重解析用）。 */
         const val KEY_FID = "fid"

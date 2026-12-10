@@ -16,10 +16,6 @@ data class DownloadUiState(
     val urlInput: String = "",
     /** 线程选择（v5.1.0：auto/8~1024，默认 512；v0.15 全局生效）。 */
     val threadsChoice: String = "512",
-    /** v0.15：渐进加速（少量起步→翻倍爬到目标线程数）。 */
-    val rampMode: Boolean = false,
-    /** v0.15：突破网盘限速保护（忽略实测并发拐点，风险自负）。 */
-    val ignoreCap: Boolean = false,
 ) {
     val activeCount: Int
         get() = tasks.count {
@@ -38,10 +34,6 @@ sealed interface DownloadIntent {
 
     /** 线程选择切换（v5.1.0）。 */
     data class ThreadsChanged(val choice: String) : DownloadIntent
-    /** v0.15：渐进加速开关。 */
-    data class RampChanged(val enabled: Boolean) : DownloadIntent
-    /** v0.15：突破网盘限速保护开关。 */
-    data class IgnoreCapChanged(val enabled: Boolean) : DownloadIntent
     data class Cancel(val taskId: String) : DownloadIntent
     data class Retry(val taskId: String) : DownloadIntent
 }

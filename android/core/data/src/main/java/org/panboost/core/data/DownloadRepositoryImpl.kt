@@ -115,9 +115,6 @@ class DownloadRepositoryImpl @Inject constructor(
                     // v7.5.0：fid 用于直链过期后回原网盘重解析
                     MultiThreadDownloadWorker.KEY_FID to task.fid,
                     MultiThreadDownloadWorker.KEY_THREADS to parseThreads(task.threadsChoice),
-                    // v0.15：渐进加速 / 突破限速保护（全局偏好，对所有入口生效）
-                    MultiThreadDownloadWorker.KEY_RAMP to prefs.rampMode,
-                    MultiThreadDownloadWorker.KEY_IGNORE_CAP to prefs.ignoreCap,
                     // v7.8.0：稳定任务 id——分片目录按它命名，重试才能
                     // 接上同一批 part（旧实现用 work id，重试=新目录=重下）
                     MultiThreadDownloadWorker.KEY_TASK_ID to task.id,
