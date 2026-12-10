@@ -184,6 +184,9 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         val mime = inputData.getString(MockDownloadWorker.KEY_MIME)
             ?: "application/octet-stream"
         val threadsChoice = inputData.getInt(KEY_THREADS, DEFAULT_THREADS)
+        // v0.15：全局下载偏好（对所有入口生效，不再只有"粘贴直链"能选线程）
+        val rampMode = inputData.getBoolean(KEY_RAMP, false)
+        val ignoreCap = inputData.getBoolean(KEY_IGNORE_CAP, false)
         // v6.2.0：网盘无关的下载上下文（根治三处写死夸克）——
         // panKey 经 DownloadTask 传入；URL 兜底反查（直链/历史重跑）
         val pan = panFor(inputData.getString(KEY_PAN), url)
@@ -312,43 +315,66 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
 
         // v7.7.0：按网盘实测拐点夹一道（PanBudget）
         // 迅雷单 IP 封 16 条，超了**不是变慢而是 CDN 大面积 503**——
-        // 这是服务端硬约束，不属于"用户主权"能覆盖的范畴。没有实测
-        // 数据的网盘（百度/蓝奏等）原样放行，不拿猜的数字削速度。
-        val threads = PanBudget.clamp(pan?.key, requestedThreads)
-        if (threads != requestedThreads) {
-            appLog.info(
-                "download",
-                "并发 $requestedThreads → $threads：${pan?.name ?: pan?.key} 实测拐点 " +
-                    "${PanBudget.forPan(pan?.key)} 条，超出易触发限流/503",
-            )
+        // 这是服务端硬约束。v0.15：新增 ignoreCap 开关，用户可显式选择
+        // 无视保护（风险自负）；默认仍夹，避免不知情的用户踩 503。
+        val threads = if (ignoreCap) {
+            if (PanBudget.wasClamped(pan?.key, requestedThreads)) {
+                appLog.warn(
+                    "download",
+                    "用户已开启『突破限速保护』：$requestedThreads 线程无视 " +
+                        "${pan?.name ?: pan?.key} 实测拐点 ${PanBudget.forPan(pan?.key)}，" +
+                        "若出现 503/变慢请关闭该开关",
+                )
+            }
+            requestedThreads
+        } else {
+            val capped = PanBudget.clamp(pan?.key, requestedThreads)
+            if (capped != requestedThreads) {
+                appLog.info(
+                    "download",
+                    "并发 $requestedThreads → $capped：${pan?.name ?: pan?.key} 实测拐点 " +
+                        "${PanBudget.forPan(pan?.key)} 条，超出易触发限流/503" +
+                        "（可在下载页开启『突破限速保护』强制满速）",
+                )
+            }
+            capped
         }
 
-        // ---- 块模型（v0.14：threads×8 块，4MB~64MB 自适应；
-        // 块数受 MIN_PIECE 顶起后 workers=min(threads, nblocks) 自然收缩） ----
+        // ---- 块模型（v0.15：解除块数对高并发的反向限制） ----
+        // v0.14 把块下限设为 4MB，副作用是 1GB 文件只切成 256 块，
+        // workers=min(选的线程, 256)——选 1024 实际只开 256，线程选择形同虚设。
+        // 修复：块下限按线程数动态退让——高并发时允许更小块，保证
+        // nblocks ≥ threads（每个 worker 至少一块）。低并发仍用 4MB 大块
+        // 保留 v0.14 的"单连接吃满吞吐"收益。
+        val dynamicMinPiece = minOf(MIN_PIECE, total / threads.toLong().coerceAtLeast(1))
+            .coerceAtLeast(64L * 1024)  // 保底 64KB，避免块碎到爆量请求
         val block = (total / (threads.toLong() * BLOCKS_PER_WORKER))
-            .coerceIn(MIN_PIECE, MAX_PIECE)
+            .coerceIn(dynamicMinPiece, MAX_PIECE)
         val nblocks = ((total + block - 1) / block).toInt()
-        // v6.5.0：用户主权——选多少线程开多少 worker（上限 MAX_THREADS
-        // 1024）；慢启动/退避砍配额作为保护层保留
         val workers = threads.coerceAtMost(nblocks)
-        // v8.1.0：并发策略对齐云析（CYQawa/YunX 真机验证）——固定跑用户选择值。
-        //
-        // 旧实现（v7.6-v8.0）用 AIMD + 跨任务并发记忆，真机实测反而把速度压到
-        // 258KB/s：撞一次限流就 ×0.75 回退并记住 ssthresh，配合记忆里上次的低值，
-        // 并发一路掉到 floor=8、且再也爬不回用户选的 512。云析没有这套自适应，
-        // 就是固定并发跑（默认32/可选512），只对迅雷夹到8，真机稳定 MB 级。
-        //
-        // 修复：起步并发 = 用户选择值（不再被跨任务记忆压低），floor 也抬到
-        // 用户选择值（撞限流不再把并发打到个位数）。AIMD 保留仅用于观测/限流计数，
-        // 不再吞吞吐。跨任务记忆只记不读（留作以后分析，不参与起步决策）。
         val ceiling = workers.coerceAtLeast(Aimd.MIN_LIMIT)
-        val startAt = ceiling  // 直接以目标并发起步，不慢启动、不被记忆压低
-        val aimd = Aimd(floor = ceiling, ceiling = ceiling, start = startAt)
-        appLog.info(
-            "download",
-            "并发控制（云析模式）：固定 $startAt 并发（用户选择 $workers），" +
-                "撞限流不降并发",
-        )
+        val aimd = if (rampMode) {
+            // v0.15 渐进加速：从 8 条起步，时间驱动翻倍爬到用户选的线程数；
+            // 撞限流回退后安静 3s 自动恢复慢启动，能重新爬回目标（旧版缺陷）。
+            val rampStart = minOf(Aimd.DEFAULT_START, ceiling).coerceAtLeast(Aimd.MIN_LIMIT)
+            appLog.info(
+                "download",
+                "并发控制（渐进加速）：从 $rampStart 起步，按时间翻倍爬到 $ceiling；" +
+                    "撞限流回退后 3s 自动恢复",
+            )
+            Aimd(
+                floor = Aimd.MIN_LIMIT, ceiling = ceiling, start = rampStart,
+                recoverAfterMs = Aimd.RECOVER_MS,
+            )
+        } else {
+            // 云析模式（默认）：固定目标并发直接起跑，撞限流不降并发。
+            appLog.info(
+                "download",
+                "并发控制（固定模式）：$ceiling 并发（用户选择 $workers），撞限流不降并发" +
+                    if (rampMode) "" else "（可在下载页开启『渐进加速』)",
+            )
+            Aimd(floor = ceiling, ceiling = ceiling, start = ceiling)
+        }
         // v7.8.0：分片目录按**稳定任务 id** 命名（旧实现用 work id，
         // 重试即新 id → 新目录 → 上次进度全废）
         val dir = File(appContext.cacheDir, "parts_$taskId")
@@ -1068,7 +1094,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                 DownloadGuard.Verdict.CHALLENGE -> {
                     // 挑战页无法在 Worker 内交互式通过：砍并发 + 退避，
                     // 并把原因写进日志（用户可在「账号」页重新登录后重跑）
-                    aimd?.onThrottled()
+                    aimd?.onThrottled(System.currentTimeMillis())
                     attempt++
                     appLog.warn(
                         "download",
@@ -1081,7 +1107,7 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
 
                 DownloadGuard.Verdict.RATE_LIMITED,
                 DownloadGuard.Verdict.SERVER_ERROR -> {
-                    aimd?.onThrottled()
+                    aimd?.onThrottled(System.currentTimeMillis())
                     attempt++
                     val local = BACKOFF_MS[minOf(attempt - 1, BACKOFF_MS.size - 1)]
                     // v8.3.0：尊重服务端 Retry-After（反风控）——服务端明确
@@ -1924,6 +1950,10 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
         const val KEY_URLS = "urls"
         const val KEY_THREADS = "threads"
         const val KEY_SPEED = "speed"
+
+        /** v0.15：渐进加速 / 突破限速保护（全局下载偏好下发）。 */
+        const val KEY_RAMP = "ramp"
+        const val KEY_IGNORE_CAP = "ignoreCap"
 
         /** v7.5.0：网盘文件 id（直链过期重解析用）。 */
         const val KEY_FID = "fid"

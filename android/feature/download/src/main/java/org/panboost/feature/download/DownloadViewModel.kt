@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.stateIn
+import org.panboost.core.data.DownloadPrefs
 import org.panboost.core.domain.DownloadRepository
 import org.panboost.core.domain.DownloadStatus
 import org.panboost.core.domain.DownloadTask
@@ -29,18 +30,27 @@ import javax.inject.Inject
 @HiltViewModel
 class DownloadViewModel @Inject constructor(
     private val downloadRepository: DownloadRepository,
+    private val prefs: DownloadPrefs,
 ) : ViewModel() {
 
     private val _urlInput = MutableStateFlow("")
-    private val _threadsChoice = MutableStateFlow("512")
+    // v0.15：从全局偏好恢复，杀进程后选择不再归位
+    private val _threadsChoice = MutableStateFlow(prefs.threadsChoice)
+    private val _rampMode = MutableStateFlow(prefs.rampMode)
+    private val _ignoreCap = MutableStateFlow(prefs.ignoreCap)
 
     val uiState: StateFlow<DownloadUiState> =
         kotlinx.coroutines.flow.combine(
             downloadRepository.observeAll(),
             _urlInput,
             _threadsChoice,
-        ) { tasks, url, threads ->
-            DownloadUiState(tasks = tasks, urlInput = url, threadsChoice = threads)
+            _rampMode,
+            _ignoreCap,
+        ) { tasks, url, threads, ramp, ignoreCap ->
+            DownloadUiState(
+                tasks = tasks, urlInput = url, threadsChoice = threads,
+                rampMode = ramp, ignoreCap = ignoreCap,
+            )
         }
             .stateIn(
                 scope = viewModelScope,
@@ -53,7 +63,18 @@ class DownloadViewModel @Inject constructor(
             DownloadIntent.StartMockDownload -> startMockDownload()
             DownloadIntent.StartUrlDownload -> startUrlDownload()
             is DownloadIntent.UrlChanged -> _urlInput.value = intent.url
-            is DownloadIntent.ThreadsChanged -> _threadsChoice.value = intent.choice
+            is DownloadIntent.ThreadsChanged -> {
+                _threadsChoice.value = intent.choice
+                prefs.threadsChoice = intent.choice  // v0.15：落盘，所有入口生效
+            }
+            is DownloadIntent.RampChanged -> {
+                _rampMode.value = intent.enabled
+                prefs.rampMode = intent.enabled
+            }
+            is DownloadIntent.IgnoreCapChanged -> {
+                _ignoreCap.value = intent.enabled
+                prefs.ignoreCap = intent.enabled
+            }
             is DownloadIntent.Cancel -> downloadRepository.cancel(intent.taskId)
             is DownloadIntent.Retry -> {
                 // v5.3.3：从当前状态找原任务（完整 URL/文件名/线程）

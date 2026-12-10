@@ -40,24 +40,39 @@ class DownloadRepositoryImpl @Inject constructor(
     private val appLog: org.panboost.core.logging.AppLog,
     // v7.5.0：任务参数持久化（WorkInfo 不含 inputData——重试/恢复靠它）
     private val params: DownloadTaskParamsStore,
+    // v0.15：全局下载偏好（线程数/渐进/突破保护），对所有入口统一下发
+    private val prefs: DownloadPrefs,
 ) : DownloadRepository {
 
     private val workManager: WorkManager
         get() = WorkManager.getInstance(context)
 
     override fun enqueue(task: DownloadTask) {
-        params.put(task.id, task.toParams())
-        val request = if (task.url.startsWith("mock://")) {
-            mockRequest(task)
+        // v0.15：用全局偏好覆盖任务线程选择——修复"从网盘文件列表点下载
+        // 时 UI 选择的线程数根本没传进去"的缺陷。所有入口一致生效。
+        val effective = applyPrefs(task)
+        params.put(effective.id, effective.toParams())
+        val request = if (effective.url.startsWith("mock://")) {
+            mockRequest(effective)
         } else {
-            urlRequest(task)
+            urlRequest(effective)
         }
         workManager.enqueueUniqueWork(
-            uniqueName(task.id),
+            uniqueName(effective.id),
             ExistingWorkPolicy.KEEP,
             request,
         )
     }
+
+    /**
+     * v0.15：全局偏好覆盖到任务。
+     *
+     * 只有一个例外：直链下载入口在 DownloadViewModel 里已把用户当场选的
+     * 值写进 task.threadsChoice，且该值 == 当前 prefs（切换时即写回），
+     * 所以统一用 prefs 覆盖不会冲突。重试时同样以当前偏好为准。
+     */
+    private fun applyPrefs(task: DownloadTask): DownloadTask =
+        task.copy(threadsChoice = prefs.threadsChoice)
 
     private fun mockRequest(task: DownloadTask): OneTimeWorkRequest {
         val request = OneTimeWorkRequestBuilder<MockDownloadWorker>()
@@ -100,6 +115,9 @@ class DownloadRepositoryImpl @Inject constructor(
                     // v7.5.0：fid 用于直链过期后回原网盘重解析
                     MultiThreadDownloadWorker.KEY_FID to task.fid,
                     MultiThreadDownloadWorker.KEY_THREADS to parseThreads(task.threadsChoice),
+                    // v0.15：渐进加速 / 突破限速保护（全局偏好，对所有入口生效）
+                    MultiThreadDownloadWorker.KEY_RAMP to prefs.rampMode,
+                    MultiThreadDownloadWorker.KEY_IGNORE_CAP to prefs.ignoreCap,
                     // v7.8.0：稳定任务 id——分片目录按它命名，重试才能
                     // 接上同一批 part（旧实现用 work id，重试=新目录=重下）
                     MultiThreadDownloadWorker.KEY_TASK_ID to task.id,
@@ -173,14 +191,15 @@ class DownloadRepositoryImpl @Inject constructor(
         // v5.3.3：重试重建原任务（此前误用 MockDownloadWorker——
         // "点击重试后自动变成模拟下载"的根因）
         // v7.5.0：参数先落库，保证下次 toTask 仍能还原真实 URL/fid
-        params.put(task.id, task.toParams())
-        val request = if (task.url.startsWith("mock://")) {
-            mockRequest(task)
+        val effective = applyPrefs(task)
+        params.put(effective.id, effective.toParams())
+        val request = if (effective.url.startsWith("mock://")) {
+            mockRequest(effective)
         } else {
-            urlRequest(task)
+            urlRequest(effective)
         }
         workManager.enqueueUniqueWork(
-            uniqueName(task.id),
+            uniqueName(effective.id),
             ExistingWorkPolicy.REPLACE,
             request,
         )

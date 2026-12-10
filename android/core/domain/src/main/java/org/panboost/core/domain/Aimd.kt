@@ -29,6 +29,15 @@ class Aimd(
     start: Int = DEFAULT_START,
     private val rampMs: Long = RAMP_INTERVAL_MS,
     private val aiDivisor: Int = AI_DIVISOR,
+    /**
+     * v0.15 渐进加速：撞限流后经过多少毫秒**无新限流**就重新进入慢启动，
+     * 把 ssthresh 抬回 ceiling，从而能爬回用户选的目标线程数。
+     *
+     * 0 = 关闭（默认，保持原云析语义：撞墙后永久停在加性阶段）。
+     * 渐进模式下 worker 传入 [RECOVER_MS]，修复"撞一次限流就再也回不到
+     * 512"的旧缺陷——当初正是该缺陷导致 v8.1.0 把 AIMD 整个锁死。
+     */
+    private val recoverAfterMs: Long = 0L,
 ) {
 
     enum class Phase { SLOW_START, CONGESTION_AVOIDANCE }
@@ -53,6 +62,8 @@ class Aimd(
     // 每次 tick 都重新初始化，慢启动永远爬不上去
     private var lastRampAt = NOT_STARTED
     private var aiCredits = 0
+    /** v0.15：最近一次限流时刻（渐进恢复用）。 */
+    private var lastThrottleAt = NOT_STARTED
 
     /**
      * 时间驱动爬升（由排队中的 worker 周期调用）。
@@ -61,6 +72,16 @@ class Aimd(
      * 时不该在恢复瞬间暴涨。
      */
     fun onTick(nowMs: Long): Int {
+        // v0.15 渐进恢复：撞限流后安静了 recoverAfterMs，说明这道墙已经
+        // 过去（CDN 限速通常是短窗口），重新进慢启动把 ssthresh 抬回 ceiling，
+        // 让并发能爬回用户选的目标——修复旧 AIMD"撞一次就永久回不去"的缺陷。
+        if (recoverAfterMs > 0 && phase == Phase.CONGESTION_AVOIDANCE &&
+            lastThrottleAt != NOT_STARTED && nowMs - lastThrottleAt >= recoverAfterMs) {
+            phase = Phase.SLOW_START
+            ssthresh = ceiling
+            lastRampAt = nowMs   // 从当前时刻重新计，避免下一 tick 连补 4 档暴涨
+            lastThrottleAt = NOT_STARTED
+        }
         if (phase != Phase.SLOW_START) return limit
         if (lastRampAt == NOT_STARTED) {
             lastRampAt = nowMs
@@ -104,12 +125,19 @@ class Aimd(
      * 砍半会让吞吐直接腰斩且恢复很慢；3/4 只退一步就够绕开，
      * 连续撞墙才会继续退到 floor。
      */
-    fun onThrottled(): Int {
+    fun onThrottled(): Int = onThrottled(NOT_STARTED)
+
+    /**
+     * v0.15：带时刻的限流入口（渐进模式 worker 调用）。
+     * [nowMs] 用于恢复计时；传 [NOT_STARTED]（-1）则不启用恢复，兼容旧行为。
+     */
+    fun onThrottled(nowMs: Long): Int {
         throttledCount++
         phase = Phase.CONGESTION_AVOIDANCE
         aiCredits = 0
         limit = (limit * DECREASE_NUM / DECREASE_DEN).coerceAtLeast(floor)
         ssthresh = limit
+        if (recoverAfterMs > 0 && nowMs >= 0) lastThrottleAt = nowMs
         return limit
     }
 
@@ -119,6 +147,8 @@ class Aimd(
             if (throttledCount > 0) " 限流${throttledCount}次" else ""
 
     companion object {
+        /** v0.15：渐进模式撞限流后的恢复等待（3s）。 */
+        const val RECOVER_MS = 3_000L
         const val MIN_LIMIT = 4
         const val MAX_LIMIT = 1024
         const val DEFAULT_START = 16

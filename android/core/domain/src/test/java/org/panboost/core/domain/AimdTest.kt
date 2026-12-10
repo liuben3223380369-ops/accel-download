@@ -121,6 +121,41 @@ class AimdTest {
     }
 
     @Test
+    fun `渐进模式撞限流后能恢复爬回目标`() {
+        // v0.15：渐进模式（recoverAfterMs>0）撞墙回退后，安静够久应重新
+        // 慢启动并把 ssthresh 抬回 ceiling，从而爬回用户选的目标值——
+        // 修复旧 AIMD"撞一次就永久回不去"的缺陷。
+        val a = Aimd(floor = 4, ceiling = 512, start = 8, recoverAfterMs = 3_000L)
+        a.onTick(0L)
+        // 爬到较高位后撞墙
+        repeat(6) { a.onTick((it + 1) * 300L) }
+        assertTrue("撞墙前应已爬升，实际 ${a.limit}", a.limit >= 64)
+        a.onThrottled(2_000L) // limit *= 3/4，进加性，记时刻
+        val afterThrottle = a.limit
+        // 加性阶段 tick 不动
+        assertEquals(afterThrottle, a.onTick(4_000L))
+        // 安静满 3s（now - 2000 >= 3000）→ 重新慢启动
+        a.onTick(5_000L)
+        assertEquals(Aimd.Phase.SLOW_START, a.phase)
+        // 继续 tick 应重新翻倍往上爬（能回到目标方向）
+        val before = a.limit
+        val climbed = a.onTick(5_300L)
+        assertTrue("恢复后应重新爬升 before=$before after=$climbed", climbed > before)
+    }
+
+    @Test
+    fun `渐进模式未到恢复时间不爬升`() {
+        val a = Aimd(floor = 4, ceiling = 512, start = 8, recoverAfterMs = 3_000L)
+        a.onTick(0L)
+        repeat(6) { a.onTick((it + 1) * 300L) }
+        a.onThrottled(2_000L)
+        val after = a.limit
+        // 只过了 1s，未到 3s 恢复窗口，仍在加性、tick 不爬
+        assertEquals(after, a.onTick(3_000L))
+        assertEquals(Aimd.Phase.CONGESTION_AVOIDANCE, a.phase)
+    }
+
+    @Test
     fun `云析模式 floor等于ceiling时撞限流并发不下降`() {
         // v8.1.0：Worker 以 floor=ceiling=用户选择值构造 Aimd（云析模式）。
         // 这锁定了"撞限流不吞吞吐"的不变量——防止以后又改回压到个位数导致 258KB/s。

@@ -103,6 +103,28 @@ internal fun DownloadScreenContent(
                         )
                     }
                 }
+                // v0.15：两项高级开关——对所有下载入口生效（含网盘文件列表）
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(Metrics.gapSmall),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    FilterChip(
+                        selected = uiState.rampMode,
+                        onClick = { onIntent(DownloadIntent.RampChanged(!uiState.rampMode)) },
+                        label = { Text("渐进加速", style = MaterialTheme.typography.labelSmall) },
+                    )
+                    FilterChip(
+                        selected = uiState.ignoreCap,
+                        onClick = { onIntent(DownloadIntent.IgnoreCapChanged(!uiState.ignoreCap)) },
+                        label = { Text("突破限速保护", style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+                Text(
+                    text = "线程选择对所有下载生效 · 渐进加速=从少量连接逐步加到目标(撞限流自动恢复) · " +
+                        "突破保护=无视网盘并发上限(可能导致 503，风险自负)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Button(
                     onClick = { onIntent(DownloadIntent.StartUrlDownload) },
                     enabled = uiState.urlInput.startsWith("http"),
