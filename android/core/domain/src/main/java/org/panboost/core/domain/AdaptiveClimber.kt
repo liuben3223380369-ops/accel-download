@@ -36,15 +36,17 @@ class AdaptiveClimber(
     start: Int = DEFAULT_START,
     private val rampMs: Long = RAMP_MS,
     private val recoverAfterMs: Long = RECOVER_MS,
+    /** true = 固定并发档（对齐 YunX）：直接使用 ceiling，不慢启动、不爬山、不留退避。 */
+    private val fixed: Boolean = false,
 ) {
     enum class Phase { SLOW_START, CRUISE, BACKOFF }
 
-    /** 当前并发上限（worker 只读，用于门控）。 */
+    /** 当前并发上限（worker 只读，用于门控）。固定档直接取 ceiling。 */
     @Volatile
-    var limit: Int = start.coerceIn(floor, ceiling)
+    var limit: Int = (if (fixed) ceiling else start).coerceIn(floor, ceiling)
         private set
 
-    var phase: Phase = Phase.SLOW_START
+    var phase: Phase = if (fixed) Phase.CRUISE else Phase.SLOW_START
         private set
 
     /** 限流次数（日志/诊断用）。 */
@@ -70,6 +72,7 @@ class AdaptiveClimber(
      * 到 [CRUISE_START] 后转入爬山阶段——不让慢启动直接冲到天花板。
      */
     fun onTick(nowMs: Long): Int {
+        if (fixed) return limit
         if (phase != Phase.SLOW_START) {
             // 退避冷却结束 → 自动恢复爬山（健壮性核心：不会卡在低位）
             if (phase == Phase.BACKOFF && lastThrottleAt != NOT_STARTED &&
@@ -107,6 +110,7 @@ class AdaptiveClimber(
      */
     fun onSample(nowMs: Long, totalBps: Long, inflight: Int = Int.MAX_VALUE): Int {
         if (totalBps > peakBps) peakBps = totalBps
+        if (fixed) return limit
         if (phase != Phase.CRUISE) return limit
         // 收尾保护：在飞块很少时吞吐必然下降（没活干），不能误判为并发过高
         if (inflight < maxOf(floor, limit / 4)) return limit
@@ -160,6 +164,7 @@ class AdaptiveClimber(
      */
     fun onThrottled(nowMs: Long): Int {
         throttledCount++
+        if (fixed) return limit
         phase = Phase.BACKOFF
         limit = (limit * BACKOFF_NUM / BACKOFF_DEN).coerceIn(floor, ceiling)
         lastThrottleAt = nowMs

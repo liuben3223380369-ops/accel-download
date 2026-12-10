@@ -53,4 +53,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.apk dist/*.sha256 \
             --title "盘加速 $GITHUB_REF_NAME" \
-            --notes "修复吞吐统计误算、排队日志风暴和速度显示滞后。"
+            --notes "按 YunX 实测实现修正：移除 HTTP 永久慢链黑名单；整站降速时仍每轮换线 2 路；并发档位固定，不再越慢越扩容。"

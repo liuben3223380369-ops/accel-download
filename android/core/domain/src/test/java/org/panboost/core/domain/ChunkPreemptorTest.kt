@@ -161,13 +161,12 @@ class ChunkPreemptorTest {
     }
 
     @Test
-    fun `全局都慢时不抢占避免重连风暴`() {
-        // v0.17：512 路每路 7KB/s（avg 低于绝对下限 12KB），非收尾阶段
-        // 全被判慢——此时抢占只会重连风暴，必须整体跳过。
+    fun `全局都慢时仍按 YunX 规则抢占最慢的两路`() {
+        // 对齐 YunX：全局慢不能整体跳过，否则僵死连接会一直占名额。
+        // 每轮仍受 MAX_PER_TICK=2 与 MAX_PER_CHUNK=3 限制，避免风暴。
         val s = (0 until 12).map { sample("c$it", lastBps = 7 * 1024) }
         assertEquals(
-            "高并发(12路)+全局慢(avg=7KB<12KB)不应抢任何片",
-            0,
+            ChunkPreemptor.MAX_PER_TICK,
             ChunkPreemptor.select(s, avgPerConnBps = 7 * 1024, nowMs = now).size,
         )
     }

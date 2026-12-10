@@ -130,6 +130,22 @@ class AdaptiveClimberTest {
     }
 
     @Test
+    fun `固定档直接使用ceiling且不随吞吐或限流变化`() {
+        val c = AdaptiveClimber(
+            floor = 4,
+            ceiling = 64,
+            start = 16,
+            fixed = true,
+        )
+        assertEquals(64, c.limit)
+        assertEquals(AdaptiveClimber.Phase.CRUISE, c.phase)
+        assertEquals(64, c.onTick(1_000L))
+        assertEquals(64, c.onSample(4_000L, 3L * 1024))
+        assertEquals(64, c.onSample(7_000L, 20L * 1024 * 1024))
+        assertEquals(64, c.onThrottled(8_000L))
+    }
+
+    @Test
     fun `describe含关键状态`() {
         val c = climber()
         val s = c.describe()

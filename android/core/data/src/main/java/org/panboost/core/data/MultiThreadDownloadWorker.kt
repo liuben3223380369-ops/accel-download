@@ -29,11 +29,8 @@ import org.panboost.core.domain.ChunkPreemptor
 import org.panboost.core.domain.DownloadGuard
 import org.panboost.core.domain.FolderCrawler
 import org.panboost.core.domain.InflightSample
-import org.panboost.core.domain.NodeScalingPolicy
-import org.panboost.core.domain.PanBudget
 import org.panboost.core.domain.PartDigests
 import org.panboost.core.domain.RetryAfter
-import org.panboost.core.domain.SlowLinkJudge
 import org.panboost.core.domain.TransferRateMeter
 import org.panboost.core.logging.AppLog
 import org.panboost.core.network.QuarkApi
@@ -100,10 +97,6 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
 
     /** v8.3.0：分片内容自校验——下载时记摘要、装配时比对（反磁盘损坏/块错位）。 */
     private val partDigests = PartDigests()
-
-    // v0.9：慢链相对判据的样本池——近期完成块 (链序号, B/s)，
-    // 按链排除后取中位数作基准（自校准，替代静态带宽预算）
-    private val recentBps = java.util.ArrayDeque<Pair<Int, Long>>()
 
     /**
      * v7.8.0：Range 降级闸门。
@@ -345,32 +338,26 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             MAX_CHUNKS,
         ).coerceAtLeast(1)
         val block = (total + nblocks - 1) / nblocks
-        // worker 数量按上限开满；实际并发由 AdaptiveClimber.limit 门控
+        // 对齐 YunX：worker 数就是实际并发数；不预留空闲 worker，
+        // 也不在运行期增删。AdaptiveClimber 仅以 fixed 模式提供统一只读接口。
         val workers = ceilingThreads.coerceAtMost(nblocks)
         val ceiling = workers.coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
 
-        // v0.17（云析实证修正）：起步必须保守，绝不再拿 PanBudget 拐点当起步值。
-        // v0.16 的致命错误：PanBudget.forPan(quark)=512 → start=512 → 慢启动瞬间
-        // 结束、512 路同时建连，单连接被压到 7KB/s，抢占看门狗疯狂掐断重连，
-        // 65 秒只下 3%——日志实锤"越改越慢"。
-        // 云析（CYQawa/YunX）真机稳定 MB 级的核心：默认 32 线程起步，单连接
-        // 40~80KB/s，根本不触发抢占，靠"任务池盈余 + 尾部收缩"抗慢片，而非
-        // 用抢占去救慢连接。这里照搬：起步 16（迅雷 8 避 503），按实测吞吐
-        // 爬山向上探，天花板仍是用户选择值。
-        val budgetCap = PanBudget.forPan(pan?.key)
-        val safeStart = if (pan?.key == "xunlei") 8 else AdaptiveClimber.CRUISE_START / 2
-        val startAt = minOf(safeStart, ceiling).coerceAtLeast(AdaptiveClimber.MIN_LIMIT)
+        // 对齐 YunX：并发档位一次固定为选定值，不做慢启动/吞吐爬山/
+        // 自动回退。YunX DownloadManager 的 actualWorkers 也是 runTask
+        // 一次确定后不再增删；动态的只有弹性分片和单路慢连接换线。
         val climber = AdaptiveClimber(
             floor = AdaptiveClimber.MIN_LIMIT,
             ceiling = ceiling,
-            start = startAt,
+            start = workers,
             recoverAfterMs = AdaptiveClimber.RECOVER_MS,
+            fixed = true,
         )
         appLog.info(
             "download",
-            "自适应调度（云析式保守起步）：${pan?.name ?: pan?.key ?: "直链"} 从 $startAt 起步，" +
-                "上限 $ceiling（用户选择 $workers）——按实测吞吐爬山，撞限流退避后自动恢复" +
-                if (budgetCap > 0 && budgetCap < ceiling) "；该盘拐点参考 $budgetCap" else "",
+            "并发调度（对齐 YunX 固定档）：${pan?.name ?: pan?.key ?: "直链"} " +
+                "并发 $workers（用户选择 $workers / 块 $nblocks 个）" +
+                "——固定 worker 数 + 任务池盈余 + 慢连接换线",
         )
         // v7.8.0：分片目录按**稳定任务 id** 命名（旧实现用 work id，
         // 重试即新 id → 新目录 → 上次进度全废）
@@ -454,20 +441,8 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         val totalBps = transferRate.sample(now)
                         // 平均单连接速度按真实在飞连接数计算，而不是按并发上限。
                         val avg = totalBps / samples.size.coerceAtLeast(1)
-                        // v0.18：**移除** v0.17 的"单连接效率低→降并发"闭环。
-                        //
-                        // 为什么删掉：多节点分摊后单连接速度天然偏低（512 连接
-                        // 摊到 N 个 CDN 节点，每条只剩总带宽/N），这个信号
-                        // 无法区分「节点内过度订阅」和「节点数不够」——两种情况
-                        // 都表现为单连接低，但正确动作截然相反：
-                        //   · 节点数不够 → 应该**加节点**（加直链），不是降并发；
-                        //   · 节点内过度订阅 → 应该降并发。
-                        // 一刀切降并发在多节点场景下必然压死总速（v0.17 的
-                        // 「越改越慢」）。现在把判断交给吞吐爬山 onSample：
-                        // 总吞吐跌才回退并发，这是与节点数无关的纯信号。
-                        // v0.16：把实测总吞吐喂给自适应调度器——这是爬山的核心反馈。
-                        // 收尾阶段在飞块变少会拉低总吞吐，AdaptiveClimber 内部按
-                        // inflight 数识别并跳过，不会误判为并发过高。
+                        // 对齐 YunX：并发固定，不根据吞吐增减 worker。
+                        // 这里仍保留 onSample 仅用于记录峰值，fixed 模式不会改 limit。
                         climber.onSample(now, totalBps, samples.size)
                         val limitNow = climber.limit
                         if (limitNow != lastLoggedLimit) {
@@ -484,56 +459,10 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                         }
                     }
                 }
-                // v0.18：**节点扩容协程**——把并行度的真正瓶颈打开。
-                //
-                // 背景：总吞吐 ≈ 节点数 × 单节点吞吐。真机日志里 512 并发
-                // 只有 4 条直链 = 4 个 CDN 节点，每节点 128 路过度订阅，
-                // 单连接被压到 7~10KB/s、总速卡在 1.1MB/s。瓶颈是**节点数**
-                // 而不是连接数——加连接只是在同一个节点内互相抢带宽。
-                //
-                // 这里按目标节点数（并发上限 ÷ 32 路/节点）持续补链：每次
-                // 扩链都要调一次 download API（拿新 CDN 节点），所以节奏
-                // 由 NodeScalingPolicy 控（≥5s 间隔、每批 ≤4 条），避免
-                // 对同一账号的 API 连发撞风控。
-                //
-                // 扩链是**追加**不是替换——旧链继续下载不受影响，慢链黑名单
-                // 的索引语义也不变（若整体替换会把新链误杀，多链退化回单链）。
-                val expander = launch {
-                    // 不支持多节点的网盘（百度/阿里/蓝奏等 getDownloadUrls
-                    // 只返回 1 条）直接不启动——省掉无谓的 API 调用。
-                    if (!NodeScalingPolicy.supportsMultiNode(pan?.key)) return@launch
-                    val targetNodes = NodeScalingPolicy.targetNodes(ceilingThreads)
-                    while (isActive && !isStopped) {
-                        val now = System.currentTimeMillis()
-                        val plan = NodeScalingPolicy.planExpansion(
-                            currentNodes = linkPool.nodeCount(),
-                            targetNodes = targetNodes,
-                            lastExpandAt = linkPool.lastExpandAt(),
-                            nowMs = now,
-                            expandable = true,
-                        )
-                        if (plan > 0) {
-                            val added = linkPool.expand(plan)
-                            if (added == 0) {
-                                // 该文件/网盘给不出新节点——再试也是白调 API，
-                                // 直接收手（worker 继续用现有节点跑完）
-                                appLog.info(
-                                    "download",
-                                    "节点扩容：无法获得更多 CDN 节点——保持 ${linkPool.nodeCount()} 节点继续",
-                                )
-                                return@launch
-                            }
-                            appLog.info(
-                                "download",
-                                "节点扩容：现 ${linkPool.nodeCount()} 个 CDN 节点" +
-                                    "（目标 $targetNodes），当前每节点约 " +
-                                    "${NodeScalingPolicy.connectionsPerNode(climber.limit, linkPool.nodeCount())} " +
-                                    "路连接（上限 $ceilingThreads）",
-                            )
-                        }
-                        delay(NodeScalingPolicy.EXPAND_INTERVAL_MS)
-                    }
-                }
+                // 对齐 YunX：下载侧不自动扩容 CDN 节点。YunX 的
+                // DownloadManager 只使用当前直链/账号源，不做动态节点发现；
+                // 本项目的节点扩容来自旧假设，真机日志显示 8→16 节点后
+                // 吞吐未提升，反而增加取链风控与黑名单问题，故移除。
                 (0 until workers).map { rank ->
                     async(Dispatchers.IO) {
                         // v7.7.0：错峰建连。512 路同时握手 = 瞬间 512 次
@@ -549,7 +478,6 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
                     }
                 }.awaitAll()
                 watchdog.cancel()
-                expander.cancel()
             }
             if (isStopped) {
                 dir.deleteRecursively()
@@ -907,32 +835,10 @@ class MultiThreadDownloadWorker @AssistedInject constructor(
             } finally {
                 inflight.remove(slot.key)
             }
-            // v0.9：慢链判据改「相对自校准」——真机日志 #47 实锤静态带宽
-            // 预算误杀：夸克 4 链×128 块，单块 29~49KB/s（聚合 25MB/s 超
-            // 预算），四链全进黑名单后速度塌方。现在只跟**其他链近期完成
-            // 块速的中位数**比（<35% 才杀），任何并发规模自动校准。
-            val dt = System.currentTimeMillis() - t0
-            if (dt > 0 && urls.size > 1) {
-                val bps = (endExclusive - start) * 1000 / dt
-                val others = synchronized(recentBps) {
-                    recentBps.filter { it.first != linkIdx }.map { it.second }
-                }
-                if (SlowLinkJudge.isSlowRelative(bps, others)) {
-                    if (linkPool.markSlow(epoch, linkIdx)) {
-                        val medianKb = others.filter { it > 0 }.sorted()
-                            .getOrNull(others.size / 2)?.div(1024) ?: 0
-                        appLog.info(
-                            "download",
-                            "慢链 #$linkIdx 进黑名单（单块 ${bps / 1024}KB/s，" +
-                                "其他链中位 ${medianKb}KB/s）——后续块跳过",
-                        )
-                    }
-                }
-                synchronized(recentBps) {
-                    recentBps.addLast(linkIdx to bps)
-                    while (recentBps.size > 48) recentBps.removeFirst()
-                }
-            }
+            // 对齐 YunX：HTTP 分片层不做永久慢链黑名单。YunX 只有
+            // “单分片最多换连接 3 次”，黑名单仅存在于百度 P2P 且 60 秒
+            // 自动解封。永久拉黑会把整站降速误判成节点坏了（日志里 16
+            // 个节点被拉黑 13 个），所以这里不再 markSlow。
             budget.onSuccess()
             doneBytes.addAndGet(partFile.length())
             // 速度已在读取循环按实际字节累计，此处不能再加整块长度。

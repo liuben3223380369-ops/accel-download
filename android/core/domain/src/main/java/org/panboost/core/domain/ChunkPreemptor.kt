@@ -75,9 +75,6 @@ object ChunkPreemptor {
     /** 收尾判定：在飞分片不超过这个数，就认为其余连接已无事可做。 */
     const val ENDGAME_INFLIGHT = 3
 
-    /** v0.17：在飞达到此数且全局都慢，判定为并发摊薄（非个别慢链），跳过抢占。 */
-    const val HIGH_LOAD_INFLIGHT = 8
-
     /** 收尾时的最小存活时间：比常规门槛短得多，但也要避开刚建连的爬坡期。 */
     const val ENDGAME_MIN_AGE_MS = 3_000L
 
@@ -98,19 +95,11 @@ object ChunkPreemptor {
         nowMs: Long,
     ): List<String> {
         if (samples.isEmpty()) return emptyList()
-        // v0.17（云析实证修正）：高并发 + 全局都慢时不抢占。
-        // v0.16 的抢占风暴：512 路每路只有 7KB/s（低于绝对下限 12KB），
-        // 全被判"慢连接"，每 5 秒掐断一批、重连握手 + TCP 爬坡又变慢，
-        // 形成"越抢越慢"的死循环——65 秒只下 3%，日志实锤。
-        // 云析的真机经验：多数连接 40~80KB/s 时抢占才有效（有快连接可作
-        // 参照、慢的是个别落在慢节点的）；当"很多路在飞却全都慢"，说明
-        // 是整站限速或并发摊薄。v0.18：这里不再提"降并发"——多节点分摊
-        // 后单连接天然慢，正确动作是**加节点**（加直链），由
-        // NodeScalingPolicy 负责；掐断重连只会更慢。限定在飞 ≥
-        // HIGH_LOAD_INFLIGHT 才启用——小规模（收尾/低并发）慢链仍要抢，
-        // 那是用户看到的"99% 卡住"。
+        // 对齐 YunX preemptSlowChunks：不做“全局都慢就整体跳过”。
+        // 整站降速时如果跳过抢占，0KB/s 的僵死连接会一直占着名额
+        //（真机日志里跑了 441 秒才首次换线）。YunX 只靠
+        // `lastBps < max(12KB/s, 平均/2)` + 每轮最多 2 路控制节奏。
         val endgame = samples.size <= ENDGAME_INFLIGHT
-        if (samples.size >= HIGH_LOAD_INFLIGHT && avgPerConnBps < MIN_BPS) return emptyList()
         val floor = threshold(avgPerConnBps)
         val picked = ArrayList<String>(MAX_PER_TICK)
         for (s in samples.sortedBy { it.lastBps }) {
